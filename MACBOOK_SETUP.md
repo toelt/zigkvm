@@ -18,11 +18,25 @@ launchctl bootout gui/$(id -u)/com.gokvm.daemon
 pgrep -fl gokvm   # expect no output
 ```
 
-## 1. Clone and build
+## 1. Get the code and build
+
+First time on the MacBook:
 
 ```sh
 git clone git@github.com:toelt/zigkvm.git
 cd zigkvm
+```
+
+Already cloned (updates the portable display selector and error names):
+
+```sh
+cd ~/zigkvm
+git pull
+```
+
+Build and test:
+
+```sh
 zig build
 zig build test
 ```
@@ -32,7 +46,7 @@ Expected: all 15 tests pass.
 ## 2. Create the MacBook config
 
 The example config is pre-filled for the Mac Mini; only `local_host` changes
-(same monitor AN Serial selector, device serials, and channel maps).
+(same portable monitor AN Serial selector, device serials, and channel maps).
 
 ```sh
 mkdir -p "$HOME/Library/Application Support/ZigKVM"
@@ -41,6 +55,10 @@ sed 's/^local_host: macmini/local_host: macbook/' \
   > "$HOME/Library/Application Support/ZigKVM/config.yaml"
 chmod 600 "$HOME/Library/Application Support/ZigKVM/config.yaml"
 ```
+
+If preflight reports `DisplayNotFound`, run `m1ddc display list detailed` on
+the MacBook and put a value it reports (the `AN Serial` or `System UUID`) into
+`display.selector` in the MacBook config.
 
 ## 3. Move the peripherals to the MacBook
 
@@ -74,6 +92,17 @@ Or via the daemon/hotkey:
 Result: display input `18`, peripherals on channel `1` (Mac Mini active). The
 MacBook losing the mouse/keyboard is expected after the switch; `status` on the
 MacBook still reports the last operation from `state.json`.
+
+## Troubleshooting
+
+- `mouse/keyboard: unavailable (NotPermitted)` — Input Monitoring is not
+  granted to the terminal running ZigKVM; enable it and reopen Terminal.
+- `mouse/keyboard: unavailable (ExclusiveAccess)` — another process holds the
+  HID device; quit it (e.g. a still-running GoKVM/service) and retry.
+- `display: not_attempted` / `error: DisplayNotFound` — update
+  `display.selector` as described in step 2.
+- Hotkey does nothing — make sure no other global shortcut uses
+  `Ctrl+Option+Cmd+O` and that the daemon printed `hotkey registered`.
 
 ## Recovery
 
