@@ -38,11 +38,10 @@ installed binary if running as a LaunchAgent.
 
 ## Install as a LaunchAgent (both Macs)
 
-1. Stop any foreground `zigkvm daemon` (Ctrl+C) and make sure GoKVM is disabled:
+1. Stop any foreground `zigkvm daemon` (Ctrl+C):
 
    ```sh
-   launchctl bootout gui/$(id -u)/com.gokvm.daemon
-   launchctl disable gui/$(id -u)/com.gokvm.daemon
+   launchctl bootout gui/$(id -u)/com.zigkvm.daemon 2>/dev/null || true
    ```
 
 2. Copy a stable binary and install the agent (run from the repo root):
