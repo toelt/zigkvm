@@ -3,6 +3,16 @@
 Prerequisites: Zig 0.17.1 (`zig version`), `m1ddc` at `/opt/homebrew/bin/m1ddc`.
 If missing: `brew install zig` and `brew install m1ddc`.
 
+## 0. Pre-flight: stop GoKVM on the MacBook
+
+GoKVM's daemon must not run alongside the ZigKVM test (its KeepAlive launchd
+job would otherwise keep the hotkey/service active).
+
+```sh
+launchctl bootout gui/$(id -u)/com.gokvm.daemon
+pgrep -fl gokvm   # expect no output
+```
+
 ## 1. Clone and build
 
 ```sh
@@ -62,7 +72,12 @@ MacBook still reports the last operation from `state.json`.
 
 ## Recovery
 
-GoKVM on the MacBook may stay running as a fallback (its shortcut differs), or
-use the Easy-Switch buttons on the mouse/keyboard and the monitor's input
-selection. If something fails, note the terminal output and bring it back to
-the Mac Mini session.
+Re-enable GoKVM after the test (or for a fallback):
+
+```sh
+launchctl bootstrap gui/$(id -u) "$HOME/Library/LaunchAgents/com.gokvm.daemon.plist"
+```
+
+Also available: the Easy-Switch buttons on the mouse/keyboard and the monitor's
+input selection. If something fails, note the terminal output and bring it back
+to the Mac Mini session.
