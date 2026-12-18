@@ -78,7 +78,14 @@ pub fn open(allocator: std.mem.Allocator, info: DeviceInfo) !*Device {
     _ = c.CFRetain(dev);
 
     const rc = c.IOHIDDeviceOpen(dev, 0);
-    if (rc != 0) return error.OpenFailed;
+    if (rc != 0) {
+        c.CFRelease(dev);
+        return switch (rc) {
+            c.kIOReturnNotPermitted => error.NotPermitted,
+            c.kIOReturnExclusiveAccess => error.ExclusiveAccess,
+            else => error.OpenFailed,
+        };
+    }
 
     const d = try allocator.create(Device);
     d.* = .{

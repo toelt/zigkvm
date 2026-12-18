@@ -3,6 +3,11 @@
 Prerequisites: Zig 0.17.1 (`zig version`), `m1ddc` at `/opt/homebrew/bin/m1ddc`.
 If missing: `brew install zig` and `brew install m1ddc`.
 
+**Input Monitoring permission:** grant it to the terminal/app you run ZigKVM
+from in **System Settings → Privacy & Security → Input Monitoring** (enable
+Terminal, then quit and reopen Terminal). Without it HID opens fail with
+`NotPermitted`.
+
 ## 0. Pre-flight: stop GoKVM on the MacBook
 
 GoKVM's daemon must not run alongside the ZigKVM test (its KeepAlive launchd
@@ -26,8 +31,8 @@ Expected: all 15 tests pass.
 
 ## 2. Create the MacBook config
 
-The example config is Mac Mini's; only `local_host` changes (same display UUID,
-device serials, and channel maps).
+The example config is pre-filled for the Mac Mini; only `local_host` changes
+(same monitor AN Serial selector, device serials, and channel maps).
 
 ```sh
 mkdir -p "$HOME/Library/Application Support/ZigKVM"

@@ -1,11 +1,12 @@
-# ZigKVM configuration (pre-filled for this machine; see `zigkvm discover`).
+# ZigKVM configuration (see `m1ddc display list detailed` and `zigkvm discover`).
 version: 1
 local_host: macmini
 
 display:
   backend: m1ddc
   executable: /opt/homebrew/bin/m1ddc
-  selector: 93224440-F36A-4FA7-B24B-84CA3174FBAE
+  # Monitor AN Serial: stable across both hosts (System UUID is host-specific).
+  selector: BQ80T63
 
 devices:
   mouse:
