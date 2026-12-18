@@ -1,0 +1,68 @@
+# ZigKVM — MacBook setup & reverse handoff test
+
+Prerequisites: Zig 0.17.1 (`zig version`), `m1ddc` at `/opt/homebrew/bin/m1ddc`.
+If missing: `brew install zig` and `brew install m1ddc`.
+
+## 1. Clone and build
+
+```sh
+git clone git@github.com:toelt/zigkvm.git
+cd zigkvm
+zig build
+zig build test
+```
+
+Expected: all 15 tests pass.
+
+## 2. Create the MacBook config
+
+The example config is Mac Mini's; only `local_host` changes (same display UUID,
+device serials, and channel maps).
+
+```sh
+mkdir -p "$HOME/Library/Application Support/ZigKVM"
+sed 's/^local_host: macmini/local_host: macbook/' \
+  configs/config.example.yaml \
+  > "$HOME/Library/Application Support/ZigKVM/config.yaml"
+chmod 600 "$HOME/Library/Application Support/ZigKVM/config.yaml"
+```
+
+## 3. Move the peripherals to the MacBook
+
+On the **Mac Mini**, switch to the MacBook first (hotkey `Ctrl+Option+Cmd+O`
+while its daemon runs, or `./zig-out/bin/zigkvm switch macbook`). The mouse and
+keyboard are then connected to the MacBook's channel (2), so ZigKVM on the
+MacBook can see them.
+
+## 4. Reverse handoff test on the MacBook
+
+With the MacBook owning the peripherals:
+
+```sh
+./zig-out/bin/zigkvm status
+```
+
+Expect display input `17`, mouse and keyboard on channel `2`. Then switch back:
+
+```sh
+./zig-out/bin/zigkvm switch macmini
+```
+
+Or via the daemon/hotkey:
+
+```sh
+./zig-out/bin/zigkvm daemon
+# press Ctrl+Option+Cmd+O to toggle back to macmini
+# Ctrl+C to stop; confirm daemon.sock is gone
+```
+
+Result: display input `18`, peripherals on channel `1` (Mac Mini active). The
+MacBook losing the mouse/keyboard is expected after the switch; `status` on the
+MacBook still reports the last operation from `state.json`.
+
+## Recovery
+
+GoKVM on the MacBook may stay running as a fallback (its shortcut differs), or
+use the Easy-Switch buttons on the mouse/keyboard and the monitor's input
+selection. If something fails, note the terminal output and bring it back to
+the Mac Mini session.
