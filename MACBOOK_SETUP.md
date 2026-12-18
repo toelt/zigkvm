@@ -4,9 +4,10 @@ Prerequisites: Zig 0.17.1 (`zig version`), `m1ddc` at `/opt/homebrew/bin/m1ddc`.
 If missing: `brew install zig` and `brew install m1ddc`.
 
 **Input Monitoring permission:** grant it to the terminal/app you run ZigKVM
-from in **System Settings → Privacy & Security → Input Monitoring** (enable
-Terminal, then quit and reopen Terminal). Without it HID opens fail with
-`NotPermitted`.
+from (or to `~/Library/Application Support/ZigKVM/zigkvm` when installed as a
+LaunchAgent) in **System Settings → Privacy & Security → Input Monitoring**
+(enable Terminal, then quit and reopen Terminal). Without it HID opens fail
+with `NotPermitted`.
 
 ## 0. Pre-flight: stop GoKVM on the MacBook
 
@@ -93,6 +94,32 @@ Result: display input `18`, peripherals on channel `1` (Mac Mini active). The
 MacBook losing the mouse/keyboard is expected after the switch; `status` on the
 MacBook still reports the last operation from `state.json`.
 
+## 5. Permanent setup: LaunchAgent
+
+After the handoff works, install the daemon as a login LaunchAgent so it starts
+automatically (stop any foreground `zigkvm daemon` first):
+
+```sh
+launchctl bootout gui/$(id -u)/com.zigkvm.daemon 2>/dev/null || true
+launchctl bootout gui/$(id -u)/com.gokvm.daemon 2>/dev/null || true
+launchctl disable gui/$(id -u)/com.gokvm.daemon
+
+cp zig-out/bin/zigkvm "$HOME/Library/Application Support/ZigKVM/zigkvm"
+mkdir -p "$HOME/Library/LaunchAgents"
+sed "s|__ZIGKVM_BIN__|$HOME/Library/Application Support/ZigKVM/zigkvm|" \
+  scripts/com.zigkvm.daemon.plist \
+  > "$HOME/Library/LaunchAgents/com.zigkvm.daemon.plist"
+launchctl bootstrap gui/$(id -u) "$HOME/Library/LaunchAgents/com.zigkvm.daemon.plist"
+
+pgrep -fl zigkvm
+cat /tmp/zigkvm-daemon.err.log
+```
+
+Expect `hotkey registered: Ctrl+Option+Cmd+O` and
+`daemon listening on .../daemon.sock` in the log. Run the same commands on the
+Mac Mini too (its default config at `~/Library/Application Support/ZigKVM/`
+must have `local_host: macmini`).
+
 ## Troubleshooting
 
 - `mouse/keyboard: unavailable (NotPermitted)` — Input Monitoring is not
@@ -103,12 +130,23 @@ MacBook still reports the last operation from `state.json`.
   `display.selector` as described in step 2.
 - Hotkey does nothing — make sure no other global shortcut uses
   `Ctrl+Option+Cmd+O` and that the daemon printed `hotkey registered`.
+- `NotPermitted` only after installing the LaunchAgent — grant Input Monitoring
+  to the installed binary `~/Library/Application Support/ZigKVM/zigkvm`, then
+  restart the agent: `launchctl kickstart -k gui/$(id -u)/com.zigkvm.daemon`.
 
 ## Recovery
+
+Remove the ZigKVM LaunchAgent if needed:
+
+```sh
+launchctl bootout gui/$(id -u)/com.zigkvm.daemon
+rm "$HOME/Library/LaunchAgents/com.zigkvm.daemon.plist"
+```
 
 Re-enable GoKVM after the test (or for a fallback):
 
 ```sh
+launchctl enable gui/$(id -u)/com.gokvm.daemon
 launchctl bootstrap gui/$(id -u) "$HOME/Library/LaunchAgents/com.gokvm.daemon.plist"
 ```
 
