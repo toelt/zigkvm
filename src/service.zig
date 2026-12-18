@@ -1,0 +1,408 @@
+const std = @import("std");
+const orchestrator = @import("orchestrator.zig");
+const locking = @import("lock.zig");
+
+pub const protocol_version: i64 = 1;
+
+/// How long the daemon waits for a connected client to send its request line.
+const request_read_timeout: std.Io.Timeout = .{
+    .duration = .{
+        .clock = .awake,
+        .raw = std.Io.Duration.fromMilliseconds(if (@import("builtin").is_test) 150 else 2000),
+    },
+};
+
+/// Versioned JSON-line IPC command accepted by the daemon.
+pub const Request = struct {
+    version: i64 = 0,
+    action: []const u8 = "",
+    target_host: []const u8 = "",
+    only: []const orchestrator.Component = &.{},
+    dry_run: bool = false,
+};
+
+/// Response returned by the daemon for a Request.
+pub const Response = struct {
+    record: ?orchestrator.OperationRecord = null,
+    @"error": []const u8 = "",
+    code: []const u8 = "",
+};
+
+const ConnContext = struct {
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    orch: *orchestrator.Orchestrator,
+    mutex: *std.Io.Mutex,
+};
+
+// Shutdown coordination shared with the signal handler.
+var g_stop: ?*std.atomic.Value(bool) = null;
+
+fn handleSignal(_: std.posix.SIG) callconv(.c) void {
+    if (g_stop) |s| s.store(true, .seq_cst);
+}
+
+/// Installs SIGINT/SIGTERM handlers that flip `stop`.
+pub fn installSignalHandlers(stop: *std.atomic.Value(bool)) void {
+    g_stop = stop;
+    const act: std.posix.Sigaction = .{
+        .handler = .{ .handler = handleSignal },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(.INT, &act, null);
+    std.posix.sigaction(.TERM, &act, null);
+}
+
+/// Wakes a blocked accept() by making and closing a throwaway connection.
+/// Call after `stop` has been set so the accept loop exits its wait.
+pub fn requestShutdown(io: std.Io, socket_path: []const u8) void {
+    const addr = std.Io.net.UnixAddress.init(socket_path) catch return;
+    const stream = addr.connect(io) catch return;
+    stream.close(io);
+}
+
+/// Returns true if another process holds the daemon lock.
+pub fn isDaemonRunning(io: std.Io, lock_path: []const u8) !bool {
+    return locking.isHeld(io, lock_path);
+}
+
+fn logStderr(io: std.Io, comptime fmt: []const u8, args: anytype) void {
+    if (@import("builtin").is_test) return;
+    var buf: [512]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, fmt, args) catch return;
+    std.Io.File.stderr().writeStreamingAll(io, s) catch {};
+}
+
+fn writeResponse(io: std.Io, gpa: std.mem.Allocator, stream: std.Io.net.Stream, resp: Response) void {
+    const json = std.json.Stringify.valueAlloc(gpa, resp, .{
+        .emit_null_optional_fields = false,
+    }) catch return;
+    defer gpa.free(json);
+
+    var wbuf: [4096]u8 = undefined;
+    var writer = stream.writer(io, &wbuf);
+    writer.interface.writeAll(json) catch return;
+    writer.interface.writeAll("\n") catch return;
+    writer.interface.flush() catch return;
+}
+
+/// Reads one newline-terminated line from `stream`, bounding the wait for each
+/// read so a silent or stalled client cannot block the accept loop.
+fn readRequestLine(io: std.Io, stream: std.Io.net.Stream, buf: []u8) ![]const u8 {
+    var used: usize = 0;
+    while (used < buf.len) {
+        var data = [_][]u8{buf[used..]};
+        const result = try io.operateTimeout(.{ .net_read = .{
+            .socket_handle = stream.socket.handle,
+            .data = &data,
+        } }, request_read_timeout);
+        const read = try result.net_read;
+        const n = read.data_len;
+        if (n == 0) return error.EndOfStream;
+        used += n;
+        if (std.mem.indexOfScalar(u8, buf[0..used], '\n')) |newline| {
+            return buf[0..newline];
+        }
+    }
+    return error.StreamTooLong;
+}
+
+fn handleConnection(ctx: ConnContext, stream: std.Io.net.Stream) void {
+    defer stream.close(ctx.io);
+
+    var rbuf: [64 * 1024]u8 = undefined;
+    const line = readRequestLine(ctx.io, stream, &rbuf) catch |err| {
+        if (err == error.Timeout) {
+            logStderr(ctx.io, "request read timeout\n", .{});
+        } else {
+            writeResponse(ctx.io, ctx.gpa, stream, .{ .@"error" = "invalid request", .code = "invalid" });
+        }
+        return;
+    };
+
+    var conn_arena_state = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer conn_arena_state.deinit();
+    const conn_arena = conn_arena_state.allocator();
+
+    const req = std.json.parseFromSliceLeaky(Request, conn_arena, line, .{
+        .allocate = .alloc_always,
+        .ignore_unknown_fields = true,
+    }) catch {
+        writeResponse(ctx.io, ctx.gpa, stream, .{ .@"error" = "invalid request", .code = "invalid" });
+        return;
+    };
+
+    if (req.version != protocol_version) {
+        writeResponse(ctx.io, ctx.gpa, stream, .{ .@"error" = "unsupported protocol version", .code = "invalid" });
+        return;
+    }
+
+    const is_toggle = std.mem.eql(u8, req.action, "toggle");
+    const is_switch = std.mem.eql(u8, req.action, "switch");
+    if (!is_toggle and !is_switch) {
+        writeResponse(ctx.io, ctx.gpa, stream, .{ .@"error" = "unknown action", .code = "invalid" });
+        return;
+    }
+    logStderr(ctx.io, "request: action={s} dry_run={}\n", .{ req.action, req.dry_run });
+
+    // Serialize access to the orchestrator (it shares an arena and device state
+    // with the hotkey trigger thread) and format the response while holding it.
+    var resp = Response{};
+    {
+        ctx.mutex.lockUncancelable(ctx.io);
+        defer ctx.mutex.unlock(ctx.io);
+
+        if (is_toggle) {
+            if (ctx.orch.toggle(req.dry_run)) |rec| {
+                resp.record = rec.*;
+                resp.code = orchestrator.classify(rec, null);
+                if (resp.code.len > 0) resp.@"error" = rec.err;
+            } else |err| {
+                resp.@"error" = @errorName(err);
+                resp.code = orchestrator.classify(null, err);
+            }
+        } else {
+            if (ctx.orch.switchHost(req.target_host, req.only, req.dry_run)) |rec| {
+                resp.record = rec.*;
+                resp.code = orchestrator.classify(rec, null);
+                if (resp.code.len > 0) resp.@"error" = rec.err;
+            } else |err| {
+                resp.@"error" = @errorName(err);
+                resp.code = orchestrator.classify(null, err);
+            }
+        }
+
+        // Serialize while holding the mutex: the record and its strings live in
+        // the orchestrator's per-operation arena, which the next operation resets.
+        writeResponse(ctx.io, ctx.gpa, stream, resp);
+    }
+}
+
+/// Runs the daemon: acquires the single-instance lock, listens on `socket_path`
+/// (0600), and serves requests until `stop` is set.
+pub fn run(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    socket_path: []const u8,
+    lock_path: []const u8,
+    orch: *orchestrator.Orchestrator,
+    mutex: *std.Io.Mutex,
+    stop: *std.atomic.Value(bool),
+) !void {
+    var daemon_lock = try locking.Lock.acquire(io, lock_path);
+    defer daemon_lock.release();
+
+    if (std.fs.path.dirname(socket_path)) |dir| {
+        try std.Io.Dir.createDirPath(std.Io.Dir.cwd(), io, dir);
+    }
+    // Remove a stale socket now that we hold the daemon lock.
+    std.Io.Dir.deleteFileAbsolute(io, socket_path) catch {};
+
+    const addr = try std.Io.net.UnixAddress.init(socket_path);
+    var server = try addr.listen(io, .{});
+    logStderr(io, "daemon listening on {s}\n", .{socket_path});
+    defer {
+        server.deinit(io);
+        std.Io.Dir.deleteFileAbsolute(io, socket_path) catch {};
+    }
+
+    std.Io.Dir.setFilePermissions(
+        std.Io.Dir.cwd(),
+        io,
+        socket_path,
+        std.Io.File.Permissions.fromMode(0o600),
+        .{},
+    ) catch {};
+
+    const ctx = ConnContext{ .io = io, .gpa = gpa, .orch = orch, .mutex = mutex };
+    while (!stop.load(.acquire)) {
+        const stream = server.accept(io) catch |err| {
+            if (stop.load(.acquire)) break;
+            switch (err) {
+                error.Canceled => break,
+                else => continue,
+            }
+        };
+        if (stop.load(.acquire)) {
+            stream.close(io);
+            break;
+        }
+        handleConnection(ctx, stream);
+    }
+}
+
+fn connectWithRetry(io: std.Io, socket_path: []const u8) !std.Io.net.Stream {
+    const addr = try std.Io.net.UnixAddress.init(socket_path);
+    var attempts: usize = 0;
+    while (attempts <= 50) : (attempts += 1) {
+        if (addr.connect(io)) |stream| return stream else |err| switch (err) {
+            error.FileNotFound, error.ConnectionRefused => {
+                if (attempts == 50) return err;
+                std.Io.sleep(io, std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+            },
+            else => return err,
+        }
+    }
+    return error.ConnectionRefused;
+}
+
+/// Sends a Request to the running daemon. The response is allocated from
+/// `allocator` (use an arena). `req.version` is always stamped with the
+/// current protocol version.
+pub fn send(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    socket_path: []const u8,
+    req_in: Request,
+) !Response {
+    const stream = try connectWithRetry(io, socket_path);
+    defer stream.close(io);
+
+    var req = req_in;
+    req.version = protocol_version;
+
+    const json = try std.json.Stringify.valueAlloc(allocator, req, .{});
+    defer allocator.free(json);
+
+    var wbuf: [4096]u8 = undefined;
+    var writer = stream.writer(io, &wbuf);
+    try writer.interface.writeAll(json);
+    try writer.interface.writeAll("\n");
+    try writer.interface.flush();
+
+    var rbuf: [64 * 1024]u8 = undefined;
+    var reader = stream.reader(io, &rbuf);
+    const line = try reader.interface.takeDelimiterExclusive('\n');
+
+    return std.json.parseFromSliceLeaky(Response, allocator, line, .{
+        .allocate = .alloc_always,
+        .ignore_unknown_fields = true,
+    });
+}
+
+test "request/response json round-trip" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const req = Request{
+        .version = protocol_version,
+        .action = "switch",
+        .target_host = "macbook",
+        .only = &.{ .display, .mouse },
+        .dry_run = true,
+    };
+    const json = try std.json.Stringify.valueAlloc(a, req, .{});
+    const parsed = try std.json.parseFromSliceLeaky(Request, a, json, .{
+        .allocate = .alloc_always,
+        .ignore_unknown_fields = true,
+    });
+    try std.testing.expectEqual(protocol_version, parsed.version);
+    try std.testing.expectEqualStrings("switch", parsed.action);
+    try std.testing.expectEqualStrings("macbook", parsed.target_host);
+    try std.testing.expectEqual(@as(usize, 2), parsed.only.len);
+    try std.testing.expect(parsed.dry_run);
+}
+
+var test_counter: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+
+fn serverRun(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    socket_path: []const u8,
+    lock_path: []const u8,
+    orch: *orchestrator.Orchestrator,
+    mutex: *std.Io.Mutex,
+    stop: *std.atomic.Value(bool),
+) void {
+    run(io, gpa, socket_path, lock_path, orch, mutex, stop) catch |err| {
+        var buf: [256]u8 = undefined;
+        const s = std.fmt.bufPrint(&buf, "serverRun failed: {s}\n", .{@errorName(err)}) catch return;
+        std.Io.File.stderr().writeStreamingAll(io, s) catch {};
+    };
+}
+
+fn sendRaw(io: std.Io, allocator: std.mem.Allocator, socket_path: []const u8, line: []const u8) !Response {
+    const stream = try connectWithRetry(io, socket_path);
+    defer stream.close(io);
+
+    var wbuf: [4096]u8 = undefined;
+    var writer = stream.writer(io, &wbuf);
+    try writer.interface.writeAll(line);
+    try writer.interface.writeAll("\n");
+    try writer.interface.flush();
+
+    var rbuf: [64 * 1024]u8 = undefined;
+    var reader = stream.reader(io, &rbuf);
+    const resp_line = try reader.interface.takeDelimiterExclusive('\n');
+    return std.json.parseFromSliceLeaky(Response, allocator, resp_line, .{
+        .allocate = .alloc_always,
+        .ignore_unknown_fields = true,
+    });
+}
+
+test "daemon serves requests over the unix socket" {
+    const config_mod = @import("config.zig");
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const dir_path = try arena.print("/tmp/zkd-{d}", .{test_counter.fetchAdd(1, .monotonic)});
+    std.Io.Dir.deleteTree(std.Io.Dir.cwd(), io, dir_path) catch {};
+    try std.Io.Dir.createDirPath(std.Io.Dir.cwd(), io, dir_path);
+    defer std.Io.Dir.deleteTree(std.Io.Dir.cwd(), io, dir_path) catch {};
+
+    const socket_path = try std.fs.path.join(arena, &.{ dir_path, "daemon.sock" });
+    const lock_path = try std.fs.path.join(arena, &.{ dir_path, "daemon.lock" });
+
+    const cfg = try arena.create(config_mod.Config);
+    cfg.* = .{ .local_host = "a" };
+    var orch = orchestrator.Orchestrator.init(cfg, gpa, arena, io, "", "");
+    defer orch.deinit();
+    var mutex: std.Io.Mutex = .init;
+    var stop = std.atomic.Value(bool).init(false);
+
+    const thread = try std.Thread.spawn(.{}, serverRun, .{ io, gpa, socket_path, lock_path, &orch, &mutex, &stop });
+    defer {
+        stop.store(true, .seq_cst);
+        requestShutdown(io, socket_path);
+        thread.join();
+    }
+
+    // Wait for the socket to be ready.
+    var ready = false;
+    var attempts: usize = 0;
+    while (attempts < 200 and !ready) : (attempts += 1) {
+        std.Io.Dir.accessAbsolute(io, socket_path, .{ .read = true }) catch {
+            std.Io.sleep(io, std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+            continue;
+        };
+        ready = true;
+    }
+    try std.testing.expect(ready);
+
+    // Unknown target -> invalid, without touching hardware.
+    const resp = try send(io, arena, socket_path, .{ .action = "switch", .target_host = "bogus" });
+    try std.testing.expectEqualStrings("invalid", resp.code);
+    try std.testing.expectEqualStrings("InvalidTarget", resp.@"error");
+    try std.testing.expect(resp.record == null);
+
+    // Unsupported protocol version -> invalid.
+    const bad_version = try sendRaw(io, arena, socket_path, "{\"version\":999,\"action\":\"toggle\"}");
+    try std.testing.expectEqualStrings("invalid", bad_version.code);
+
+    // Unknown action -> invalid.
+    const bad_action = try send(io, arena, socket_path, .{ .action = "explode" });
+    try std.testing.expectEqualStrings("invalid", bad_action.code);
+
+    // A silent client must not block the daemon: its read times out and the
+    // next request is still served.
+    const addr = try std.Io.net.UnixAddress.init(socket_path);
+    const silent = try addr.connect(io);
+    defer silent.close(io);
+    const after_silent = try send(io, arena, socket_path, .{ .action = "explode" });
+    try std.testing.expectEqualStrings("invalid", after_silent.code);
+}

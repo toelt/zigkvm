@@ -1,0 +1,34 @@
+# ZigKVM configuration (pre-filled for this machine; see `zigkvm discover`).
+version: 1
+local_host: macmini
+
+display:
+  backend: m1ddc
+  executable: /opt/homebrew/bin/m1ddc
+  selector: 93224440-F36A-4FA7-B24B-84CA3174FBAE
+
+devices:
+  mouse:
+    selector: F7B70B9AC5E36C9B
+  keyboard:
+    selector: 60BE98955D1721CD
+
+hosts:
+  macmini:
+    display_input: 18
+    channels:
+      mouse: 1
+      keyboard: 1
+  macbook:
+    display_input: 17
+    channels:
+      mouse: 2
+      keyboard: 2
+
+switching:
+  order: [display, mouse, keyboard]
+  require_all_devices: true
+
+hotkey:
+  enabled: true
+  shortcut: Ctrl+Option+Cmd+O

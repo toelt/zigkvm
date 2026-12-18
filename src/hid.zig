@@ -1,0 +1,275 @@
+const std = @import("std");
+const c = @import("iokit");
+
+extern fn usleep(useconds: c_uint) c_int;
+
+pub const LogitechVendorID: u16 = 0x046D;
+
+const MAX_REPORT_LEN = 64;
+const QUEUE_CAP = 64;
+
+const ReportSlot = struct {
+    data: [MAX_REPORT_LEN]u8 = undefined,
+    len: usize = 0,
+};
+
+pub const DeviceInfo = struct {
+    vendor_id: u16 = 0,
+    product_id: u16 = 0,
+    product: []const u8 = "",
+    transport: []const u8 = "",
+    serial_number: []const u8 = "",
+    physical_device_unique_id: []const u8 = "",
+    location_id: u64 = 0,
+    primary_usage_page: u16 = 0,
+    primary_usage: u16 = 0,
+    max_input_report_size: i32 = 0,
+    max_output_report_size: i32 = 0,
+    max_feature_report_size: i32 = 0,
+};
+
+pub fn enumerate(arena: std.mem.Allocator, vendor_id: u16) ![]DeviceInfo {
+    const mgr = c.IOHIDManagerCreate(null, 0) orelse return error.CreateFailed;
+    defer c.CFRelease(mgr);
+
+    try setVendorMatch(mgr, vendor_id);
+
+    const set = c.IOHIDManagerCopyDevices(mgr) orelse return error.CopyFailed;
+    defer c.CFRelease(set);
+
+    const count: usize = @intCast(c.CFSetGetCount(set));
+    if (count == 0) return &.{};
+
+    const refs = try arena.alloc(?*anyopaque, count);
+    c.CFSetGetValues(set, @ptrCast(refs.ptr));
+
+    var list: std.ArrayList(DeviceInfo) = .empty;
+    for (refs) |ref| {
+        const dev: c.IOHIDDeviceRef = @ptrCast(ref);
+        try list.append(arena, try readDeviceInfo(arena, dev));
+    }
+    return list.items;
+}
+
+// Open a specific device (matched by serial number) and start its input-report
+// run loop. Returns a Device ready for write/read/close.
+pub fn open(allocator: std.mem.Allocator, info: DeviceInfo) !*Device {
+    const mgr = c.IOHIDManagerCreate(null, 0) orelse return error.CreateFailed;
+    defer c.CFRelease(mgr);
+
+    try setVendorMatch(mgr, info.vendor_id);
+
+    const set = c.IOHIDManagerCopyDevices(mgr) orelse return error.CopyFailed;
+    defer c.CFRelease(set);
+
+    const count: usize = @intCast(c.CFSetGetCount(set));
+    const refs = try allocator.alloc(?*anyopaque, count);
+    c.CFSetGetValues(set, @ptrCast(refs.ptr));
+
+    var found: c.IOHIDDeviceRef = null;
+    for (refs) |ref| {
+        const dev: c.IOHIDDeviceRef = @ptrCast(ref);
+        if (deviceMatches(dev, info)) {
+            found = dev;
+            break;
+        }
+    }
+    const dev = found orelse return error.DeviceNotFound;
+    _ = c.CFRetain(dev);
+
+    const rc = c.IOHIDDeviceOpen(dev, 0);
+    if (rc != 0) return error.OpenFailed;
+
+    const d = try allocator.create(Device);
+    d.* = .{
+        .dev = dev,
+        .callback_buf = try allocator.alloc(u8, MAX_REPORT_LEN),
+        .thread = undefined,
+        .runloop = undefined,
+    };
+
+    d.thread = std.Thread.spawn(.{}, runLoopThread, .{d}) catch return error.ThreadSpawnFailed;
+
+    var waited: u32 = 0;
+    while (!d.ready.load(.acquire)) {
+        if (waited >= 2000) return error.OpenFailed;
+        _ = usleep(1000);
+        waited += 1;
+    }
+
+    return d;
+}
+
+pub const Device = struct {
+    dev: c.IOHIDDeviceRef,
+    callback_buf: []u8,
+    thread: std.Thread,
+    runloop: c.CFRunLoopRef,
+
+    removed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    closed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    ready: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    queue: [QUEUE_CAP]ReportSlot = undefined,
+    head: usize = 0,
+    tail: usize = 0,
+    count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+
+    pub fn write(self: *Device, report: []const u8) !void {
+        if (self.closed.load(.acquire) or self.removed.load(.acquire)) return error.DeviceRemoved;
+        const rc = c.IOHIDDeviceSetReport(self.dev, c.kIOHIDReportTypeOutput, report[0], @ptrCast(report.ptr), @intCast(report.len));
+        if (rc != 0) return error.WriteFailed;
+    }
+
+    pub fn read(self: *Device, timeout_ms: u32) ![]const u8 {
+        var waited: u32 = 0;
+        while (true) {
+            if (self.closed.load(.acquire)) return error.DeviceClosed;
+            if (self.removed.load(.acquire)) return error.DeviceRemoved;
+            if (self.count.load(.acquire) > 0) {
+                const head = self.head;
+                const slot = &self.queue[head];
+                self.head = (head + 1) % QUEUE_CAP;
+                _ = self.count.fetchSub(1, .release);
+                const report = slot.data[0..slot.len];
+                // Only surface HID++ reports (long 0x11 / short 0x10); skip
+                // ordinary mouse/keyboard input that shares the endpoint.
+                if (report.len >= 1 and (report[0] == 0x11 or report[0] == 0x10)) {
+                    return report;
+                }
+                continue;
+            }
+            if (waited >= timeout_ms) return error.Timeout;
+            _ = usleep(1000);
+            waited += 1;
+        }
+    }
+
+    pub fn close(self: *Device) void {
+        if (self.closed.swap(true, .release)) return;
+        c.CFRunLoopStop(self.runloop);
+        self.thread.join();
+        _ = c.IOHIDDeviceClose(self.dev, 0);
+        c.CFRelease(self.dev);
+    }
+};
+
+fn runLoopThread(d: *Device) void {
+    const rl = c.CFRunLoopGetCurrent();
+    d.runloop = rl;
+    c.IOHIDDeviceScheduleWithRunLoop(d.dev, rl, c.kCFRunLoopDefaultMode);
+    c.IOHIDDeviceRegisterInputReportCallback(d.dev, @ptrCast(d.callback_buf.ptr), @intCast(d.callback_buf.len), inputReportCallback, d);
+    c.IOHIDDeviceRegisterRemovalCallback(d.dev, removalCallback, d);
+    d.ready.store(true, .release);
+    c.CFRunLoopRun();
+    c.IOHIDDeviceRegisterInputReportCallback(d.dev, @ptrCast(d.callback_buf.ptr), @intCast(d.callback_buf.len), null, null);
+    c.IOHIDDeviceRegisterRemovalCallback(d.dev, null, null);
+    c.IOHIDDeviceUnscheduleFromRunLoop(d.dev, rl, c.kCFRunLoopDefaultMode);
+}
+
+fn removalCallback(context: ?*anyopaque, result: c.IOReturn, sender: ?*anyopaque) callconv(.c) void {
+    _ = result;
+    _ = sender;
+    const d: *Device = @ptrCast(@alignCast(context orelse return));
+    d.removed.store(true, .release);
+}
+
+fn inputReportCallback(
+    context: ?*anyopaque,
+    result: c.IOReturn,
+    sender: ?*anyopaque,
+    report_type: c.IOHIDReportType,
+    report_id: u32,
+    report: [*c]u8,
+    report_len: c.CFIndex,
+) callconv(.c) void {
+    _ = result;
+    _ = sender;
+    _ = report_type;
+    _ = report_id;
+    const d: *Device = @ptrCast(@alignCast(context orelse return));
+    if (report_len <= 0) return;
+    const n: usize = @intCast(report_len);
+    const copy_len = @min(n, MAX_REPORT_LEN);
+    if (d.count.load(.acquire) == QUEUE_CAP) return; // drop newest if full
+    const tail = d.tail;
+    @memcpy(d.queue[tail].data[0..copy_len], report[0..copy_len]);
+    d.queue[tail].len = copy_len;
+    d.tail = (tail + 1) % QUEUE_CAP;
+    _ = d.count.fetchAdd(1, .release);
+}
+
+fn setVendorMatch(mgr: c.IOHIDManagerRef, vendor_id: u16) !void {
+    var vid: i32 = vendor_id;
+    const num = c.CFNumberCreate(null, c.kCFNumberSInt32Type, &vid) orelse return error.CreateFailed;
+    defer c.CFRelease(num);
+    const vendor_key: c.CFStringRef = c.CFSTR("VendorID");
+    var keys = [1]?*const anyopaque{@ptrCast(vendor_key)};
+    var vals = [1]?*const anyopaque{@ptrCast(num)};
+    const dict = c.CFDictionaryCreate(null, &keys, &vals, 1, &c.kCFTypeDictionaryKeyCallBacks, &c.kCFTypeDictionaryValueCallBacks) orelse return error.CreateFailed;
+    defer c.CFRelease(dict);
+    c.IOHIDManagerSetDeviceMatching(mgr, dict);
+}
+
+fn deviceMatches(dev: c.IOHIDDeviceRef, info: DeviceInfo) bool {
+    if (info.serial_number.len > 0) {
+        var buf: [256]u8 = undefined;
+        const serial = readStringPropertyBuf(dev, "SerialNumber", &buf) orelse return false;
+        if (!std.mem.eql(u8, serial, info.serial_number)) return false;
+    }
+    if (info.physical_device_unique_id.len > 0) {
+        var buf: [256]u8 = undefined;
+        const uid = readStringPropertyBuf(dev, "PhysicalDeviceUniqueID", &buf) orelse return false;
+        if (!std.mem.eql(u8, uid, info.physical_device_unique_id)) return false;
+    }
+    return true;
+}
+
+fn readDeviceInfo(arena: std.mem.Allocator, dev: c.IOHIDDeviceRef) !DeviceInfo {
+    var info = DeviceInfo{};
+    var v: i64 = 0;
+    if (getIntProperty(dev, "VendorID", &v)) info.vendor_id = @intCast(v);
+    if (getIntProperty(dev, "ProductID", &v)) info.product_id = @intCast(v);
+    if (getIntProperty(dev, "LocationID", &v)) info.location_id = @intCast(v);
+    if (getIntProperty(dev, "PrimaryUsagePage", &v)) info.primary_usage_page = @intCast(v);
+    if (getIntProperty(dev, "PrimaryUsage", &v)) info.primary_usage = @intCast(v);
+    if (getIntProperty(dev, "MaxInputReportSize", &v)) info.max_input_report_size = @intCast(v);
+    if (getIntProperty(dev, "MaxOutputReportSize", &v)) info.max_output_report_size = @intCast(v);
+    if (getIntProperty(dev, "MaxFeatureReportSize", &v)) info.max_feature_report_size = @intCast(v);
+
+    info.product = try copyStringProperty(arena, dev, "Product");
+    info.transport = try copyStringProperty(arena, dev, "Transport");
+    info.serial_number = try copyStringProperty(arena, dev, "SerialNumber");
+    info.physical_device_unique_id = try copyStringProperty(arena, dev, "PhysicalDeviceUniqueID");
+
+    return info;
+}
+
+fn getIntProperty(dev: c.IOHIDDeviceRef, comptime key_name: []const u8, out: *i64) bool {
+    const key: c.CFStringRef = c.CFSTR(key_name);
+    const ref = c.IOHIDDeviceGetProperty(dev, key) orelse return false;
+    if (c.CFGetTypeID(ref) != c.CFNumberGetTypeID()) return false;
+    var val: i64 = 0;
+    if (c.CFNumberGetValue(@ptrCast(ref), c.kCFNumberSInt64Type, &val) != 0) {
+        out.* = val;
+        return true;
+    }
+    return false;
+}
+
+fn copyStringProperty(arena: std.mem.Allocator, dev: c.IOHIDDeviceRef, comptime key_name: []const u8) ![]const u8 {
+    var buf: [512]u8 = undefined;
+    const s = readStringPropertyBuf(dev, key_name, &buf) orelse return "";
+    return arena.dupe(u8, s);
+}
+
+fn readStringPropertyBuf(dev: c.IOHIDDeviceRef, comptime key_name: []const u8, buf: []u8) ?[]const u8 {
+    const key: c.CFStringRef = c.CFSTR(key_name);
+    const ref = c.IOHIDDeviceGetProperty(dev, key) orelse return null;
+    if (c.CFGetTypeID(ref) != c.CFStringGetTypeID()) return null;
+    if (c.CFStringGetCString(@ptrCast(ref), buf.ptr, @intCast(buf.len), c.kCFStringEncodingUTF8) != 0) {
+        const len = std.mem.indexOfScalar(u8, buf, 0) orelse return null;
+        return buf[0..len];
+    }
+    return null;
+}
