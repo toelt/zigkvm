@@ -1,3 +1,9 @@
 .zig-cache/
 zig-out/
 zig-pkg/
+
+# Local planning notes stay out of the public repository.
+PLAN.md
+plan.md
+*_PLAN.md
+*_plan.md

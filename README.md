@@ -91,5 +91,4 @@ rm "$HOME/Library/LaunchAgents/com.zigkvm.daemon.plist"
 ```
 
 With the daemon running, the global shortcut `Ctrl+Option+Cmd+O` toggles
-between the two hosts. See [`ZIG_PLAN.md`](ZIG_PLAN.md) for the design and
-status and [`ZIG2_PLAN.md`](ZIG2_PLAN.md) for the future event-driven design.
+between the two hosts.
