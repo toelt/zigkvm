@@ -7,16 +7,22 @@ pub const Trigger = struct {
     func: *const fn (?*anyopaque) void,
 };
 
-const WorkerArgs = struct {
-    io: std.Io,
-    stop: *std.atomic.Value(bool),
-    trigger: Trigger,
-};
-
 const RunState = struct {
     io: std.Io,
     stop: *std.atomic.Value(bool),
     trigger: Trigger,
+    pending: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    worker: ?std.Thread = null,
+
+    fn stopWorker(self: *RunState) void {
+        self.stopping.store(true, .release);
+        self.pending.store(true, .release);
+        if (self.worker) |worker| {
+            worker.join();
+            self.worker = null;
+        }
+    }
 };
 
 fn onEvent(
@@ -27,29 +33,37 @@ fn onEvent(
     _ = call_ref;
     _ = event;
     const state: *RunState = @ptrCast(@alignCast(user_data.?));
-    const args = WorkerArgs{ .io = state.io, .stop = state.stop, .trigger = state.trigger };
-    if (std.Thread.spawn(.{}, triggerWorker, .{args})) |t| {
-        t.detach();
-    } else |_| {}
+    if (!state.stopping.load(.acquire) and !state.stop.load(.acquire)) {
+        // A boolean pending flag coalesces bursts instead of creating workers.
+        state.pending.store(true, .release);
+    }
     return c.noErr;
 }
 
-fn triggerWorker(args: WorkerArgs) void {
-    waitForModifiersRelease(args.io, 500);
-    if (args.stop.load(.acquire)) return;
-    args.trigger.func(args.trigger.ctx);
+fn triggerWorker(state: *RunState) void {
+    while (!state.stopping.load(.acquire)) {
+        if (!state.pending.swap(false, .acquire)) {
+            std.Io.sleep(state.io, std.Io.Duration.fromMilliseconds(10), .awake) catch return;
+            continue;
+        }
+
+        waitForModifiersRelease(state, 500);
+        if (state.stopping.load(.acquire) or state.stop.load(.acquire)) return;
+        state.trigger.func(state.trigger.ctx);
+    }
 }
 
-fn waitForModifiersRelease(io: std.Io, timeout_ms: u64) void {
+fn waitForModifiersRelease(state: *RunState, timeout_ms: u64) void {
     const mask: c.CGEventFlags = c.kCGEventFlagMaskCommand |
         c.kCGEventFlagMaskControl |
         c.kCGEventFlagMaskAlternate |
         c.kCGEventFlagMaskShift;
     var elapsed: u64 = 0;
     while (elapsed <= timeout_ms) {
+        if (state.stopping.load(.acquire) or state.stop.load(.acquire)) return;
         const flags = c.CGEventSourceFlagsState(c.kCGEventSourceStateHIDSystemState);
         if ((flags & mask) == 0) return;
-        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(15), .awake) catch return;
+        std.Io.sleep(state.io, std.Io.Duration.fromMilliseconds(15), .awake) catch return;
         elapsed += 15;
     }
 }
@@ -58,6 +72,8 @@ fn waitForModifiersRelease(io: std.Io, timeout_ms: u64) void {
 /// the Carbon event loop on the calling thread until `stop` is set.
 pub fn run(spec: hotkey.Spec, stop: *std.atomic.Value(bool), trigger: Trigger, io: std.Io) !void {
     var state = RunState{ .io = io, .stop = stop, .trigger = trigger };
+    state.worker = std.Thread.spawn(.{}, triggerWorker, .{&state}) catch return error.ThreadSpawnFailed;
+    defer state.stopWorker();
     const state_ptr: *anyopaque = &state;
 
     const event_type = c.EventTypeSpec{
@@ -99,4 +115,20 @@ pub fn run(spec: hotkey.Spec, stop: *std.atomic.Value(bool), trigger: Trigger, i
             c.ReleaseEvent(event);
         }
     }
+}
+
+test "hotkey worker stops and joins" {
+    const Noop = struct {
+        fn trigger(_: ?*anyopaque) void {}
+    };
+
+    var stop = std.atomic.Value(bool).init(false);
+    var state = RunState{
+        .io = std.testing.io,
+        .stop = &stop,
+        .trigger = .{ .ctx = null, .func = Noop.trigger },
+    };
+    state.worker = try std.Thread.spawn(.{}, triggerWorker, .{&state});
+    state.stopWorker();
+    try std.testing.expect(state.worker == null);
 }

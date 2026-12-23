@@ -493,6 +493,7 @@ fn hotkeyTrigger(ctx_ptr: ?*anyopaque) void {
     if (ctx.stop.load(.acquire)) return;
     ctx.mutex.lockUncancelable(ctx.io);
     defer ctx.mutex.unlock(ctx.io);
+    if (ctx.stop.load(.acquire)) return;
     _ = ctx.orch.toggle(false) catch |err| {
         var buf: [256]u8 = undefined;
         const s = std.fmt.bufPrint(&buf, "hotkey toggle error: {s}\n", .{@errorName(err)}) catch return;
