@@ -55,6 +55,21 @@ fn tempPath(allocator: std.mem.Allocator, name: []const u8) ![]const u8 {
     return allocator.print("{s}/zigkvm-test-{d}-{s}", .{ std.mem.span(tmp), n, name });
 }
 
+test "isHeld propagates probe errors" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const parent = try tempPath(gpa, "not-directory");
+    defer gpa.free(parent);
+
+    var file = try std.Io.Dir.createFileAbsolute(io, parent, .{});
+    file.close(io);
+    defer std.Io.Dir.deleteFileAbsolute(io, parent) catch {};
+
+    const invalid_path = try std.fs.path.join(gpa, &.{ parent, "daemon.lock" });
+    defer gpa.free(invalid_path);
+    try std.testing.expectError(error.NotDir, isHeld(io, invalid_path));
+}
+
 test "lock excludes concurrent acquirers" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;

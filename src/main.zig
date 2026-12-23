@@ -249,8 +249,13 @@ fn runOrchestrated(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator,
     };
     defer orch.deinit();
 
-    // If the daemon owns this session, route the request through it.
-    if (service.isDaemonRunning(io, paths.daemon_lock_path) catch false) {
+    // If the daemon owns this session, route the request through it. Probe
+    // errors must not fall back to direct execution while a daemon may exist.
+    const daemon_running = service.isDaemonRunning(io, paths.daemon_lock_path) catch |err| {
+        try stderrPrint(io, "error: daemon lock probe failed: {s}\n", .{@errorName(err)});
+        return 1;
+    };
+    if (daemon_running) {
         var req = switch (cmd) {
             .target => |t| service.Request{ .action = "switch", .target_host = t, .only = only, .dry_run = dry_run },
             .toggle => service.Request{ .action = "toggle", .dry_run = dry_run },
