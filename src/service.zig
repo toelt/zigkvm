@@ -4,8 +4,8 @@ const locking = @import("lock.zig");
 
 pub const protocol_version: i64 = 3;
 
-/// How long the daemon waits for a connected client to send its request line.
-const request_read_timeout: std.Io.Timeout = .{
+/// Bounds each complete request or response exchange, including trickled input.
+const ipc_timeout: std.Io.Timeout = .{
     .duration = .{
         .clock = .awake,
         .raw = std.Io.Duration.fromMilliseconds(if (@import("builtin").is_test) 150 else 2000),
@@ -84,6 +84,7 @@ const ConnContext = struct {
     config_id: []const u8,
     orch: *orchestrator.Orchestrator,
     mutex: *std.Io.Mutex,
+    stop: *std.atomic.Value(bool),
 };
 
 // Shutdown coordination shared with the signal handler.
@@ -125,29 +126,46 @@ fn logStderr(io: std.Io, comptime fmt: []const u8, args: anytype) void {
     std.Io.File.stderr().writeStreamingAll(io, s) catch {};
 }
 
+fn writeAllTimeout(io: std.Io, stream: std.Io.net.Stream, bytes: []const u8, deadline: std.Io.Timeout) !void {
+    var written: usize = 0;
+    while (written < bytes.len) {
+        const result = try io.operateTimeout(.{
+            .net_write = .{
+                .socket_handle = stream.socket.handle,
+                // NetWrite requires a data vector; the header carries the bytes and
+                // a zero splat prevents the pattern from being sent twice.
+                .header = bytes[written..],
+                .data = &.{bytes[written..]},
+                .splat = 0,
+            },
+        }, deadline);
+        const n = try result.net_write;
+        if (n == 0) return error.WriteFailed;
+        written += n;
+    }
+}
+
 fn writeResponse(io: std.Io, gpa: std.mem.Allocator, stream: std.Io.net.Stream, resp: Response) void {
     const json = std.json.Stringify.valueAlloc(gpa, resp, .{
         .emit_null_optional_fields = false,
     }) catch return;
     defer gpa.free(json);
 
-    var wbuf: [4096]u8 = undefined;
-    var writer = stream.writer(io, &wbuf);
-    writer.interface.writeAll(json) catch return;
-    writer.interface.writeAll("\n") catch return;
-    writer.interface.flush() catch return;
+    const deadline = ipc_timeout.toDeadline(io);
+    writeAllTimeout(io, stream, json, deadline) catch return;
+    writeAllTimeout(io, stream, "\n", deadline) catch return;
 }
 
-/// Reads one newline-terminated line from `stream`, bounding the wait for each
-/// read so a silent or stalled client cannot block the accept loop.
-fn readRequestLine(io: std.Io, stream: std.Io.net.Stream, buf: []u8) ![]const u8 {
+/// Reads one newline-terminated line using a single absolute deadline for the
+/// complete request, rather than restarting the timeout after every byte.
+fn readRequestLine(io: std.Io, stream: std.Io.net.Stream, buf: []u8, deadline: std.Io.Timeout) ![]const u8 {
     var used: usize = 0;
     while (used < buf.len) {
         var data = [_][]u8{buf[used..]};
         const result = try io.operateTimeout(.{ .net_read = .{
             .socket_handle = stream.socket.handle,
             .data = &data,
-        } }, request_read_timeout);
+        } }, deadline);
         const read = try result.net_read;
         const n = read.data_len;
         if (n == 0) return error.EndOfStream;
@@ -160,10 +178,10 @@ fn readRequestLine(io: std.Io, stream: std.Io.net.Stream, buf: []u8) ![]const u8
 }
 
 fn handleConnection(ctx: ConnContext, stream: std.Io.net.Stream) void {
-    defer stream.close(ctx.io);
+    if (ctx.stop.load(.acquire)) return;
 
     var rbuf: [64 * 1024]u8 = undefined;
-    const line = readRequestLine(ctx.io, stream, &rbuf) catch |err| {
+    const line = readRequestLine(ctx.io, stream, &rbuf, ipc_timeout.toDeadline(ctx.io)) catch |err| {
         if (err == error.Timeout) {
             logStderr(ctx.io, "request read timeout\n", .{});
         } else {
@@ -202,10 +220,12 @@ fn handleConnection(ctx: ConnContext, stream: std.Io.net.Stream) void {
 
     // Serialize access to the orchestrator (it shares an arena and device state
     // with the hotkey trigger thread) and format the response while holding it.
+    if (ctx.stop.load(.acquire)) return;
     var resp = Response{};
     {
         ctx.mutex.lockUncancelable(ctx.io);
         defer ctx.mutex.unlock(ctx.io);
+        if (ctx.stop.load(.acquire)) return;
 
         if (is_toggle) {
             if (ctx.orch.toggle(req.dry_run)) |rec| {
@@ -230,6 +250,89 @@ fn handleConnection(ctx: ConnContext, stream: std.Io.net.Stream) void {
         // Serialize while holding the mutex: the record and its strings live in
         // the orchestrator's per-operation arena, which the next operation resets.
         writeResponse(ctx.io, ctx.gpa, stream, resp);
+    }
+}
+
+const connection_worker_count = 4;
+
+const ConnectionWorker = struct {
+    ctx: ConnContext,
+    stream: ?std.Io.net.Stream = null,
+    thread: ?std.Thread = null,
+};
+
+const ConnectionPool = struct {
+    io: std.Io,
+    workers: [connection_worker_count]ConnectionWorker,
+    stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    mutex: std.Io.Mutex = .init,
+
+    fn init(self: *ConnectionPool, io: std.Io, ctx: ConnContext) !void {
+        self.* = .{ .io = io, .workers = undefined };
+        for (&self.workers) |*worker| worker.* = .{ .ctx = ctx };
+        errdefer self.deinit();
+
+        for (&self.workers, 0..) |*worker, index| {
+            worker.thread = try std.Thread.spawn(.{}, connectionWorkerMain, .{ self, index });
+        }
+    }
+
+    fn deinit(self: *ConnectionPool) void {
+        self.stopping.store(true, .release);
+
+        // Shutdown wakes socket I/O without closing descriptors underneath the
+        // workers. Workers close their own streams while holding this mutex.
+        self.mutex.lockUncancelable(self.io);
+        for (&self.workers) |*worker| {
+            if (worker.stream) |stream| stream.shutdown(self.io, .both) catch {};
+        }
+        self.mutex.unlock(self.io);
+
+        for (&self.workers) |*worker| {
+            if (worker.thread) |thread| {
+                thread.join();
+                worker.thread = null;
+            }
+        }
+    }
+
+    fn assign(self: *ConnectionPool, stream: std.Io.net.Stream) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.stopping.load(.acquire)) return false;
+
+        for (&self.workers) |*worker| {
+            if (worker.thread != null and worker.stream == null) {
+                worker.stream = stream;
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+fn connectionWorkerMain(pool: *ConnectionPool, index: usize) void {
+    const io = pool.io;
+    while (!pool.stopping.load(.acquire)) {
+        pool.mutex.lockUncancelable(io);
+        const maybe_stream = pool.workers[index].stream;
+        pool.mutex.unlock(io);
+
+        if (maybe_stream) |stream| {
+            handleConnection(pool.workers[index].ctx, stream);
+
+            // Serialize close with pool shutdown so shutdown never calls
+            // shutdown(2) on a descriptor that has already been reused.
+            pool.mutex.lockUncancelable(io);
+            stream.close(io);
+            pool.workers[index].stream = null;
+            pool.mutex.unlock(io);
+        } else {
+            std.Io.sleep(io, std.Io.Duration.fromMilliseconds(10), .awake) catch {
+                pool.stopping.store(true, .release);
+                return;
+            };
+        }
     }
 }
 
@@ -270,20 +373,24 @@ pub fn run(
         .{},
     ) catch {};
 
-    const ctx = ConnContext{ .io = io, .gpa = gpa, .config_id = config_id, .orch = orch, .mutex = mutex };
-    while (!stop.load(.acquire)) {
+    const ctx = ConnContext{ .io = io, .gpa = gpa, .config_id = config_id, .orch = orch, .mutex = mutex, .stop = stop };
+    var pool: ConnectionPool = undefined;
+    try pool.init(io, ctx);
+    defer pool.deinit();
+
+    while (!stop.load(.acquire) and !pool.stopping.load(.acquire)) {
         const stream = server.accept(io) catch |err| {
-            if (stop.load(.acquire)) break;
+            if (stop.load(.acquire) or pool.stopping.load(.acquire)) break;
             switch (err) {
                 error.Canceled => break,
                 else => continue,
             }
         };
-        if (stop.load(.acquire)) {
+        if (stop.load(.acquire) or pool.stopping.load(.acquire)) {
             stream.close(io);
             break;
         }
-        handleConnection(ctx, stream);
+        if (!pool.assign(stream)) stream.close(io);
     }
 }
 
@@ -320,15 +427,12 @@ pub fn send(
     const json = try std.json.Stringify.valueAlloc(allocator, req, .{});
     defer allocator.free(json);
 
-    var wbuf: [4096]u8 = undefined;
-    var writer = stream.writer(io, &wbuf);
-    try writer.interface.writeAll(json);
-    try writer.interface.writeAll("\n");
-    try writer.interface.flush();
+    const deadline = ipc_timeout.toDeadline(io);
+    writeAllTimeout(io, stream, json, deadline) catch |err| return err;
+    writeAllTimeout(io, stream, "\n", deadline) catch |err| return err;
 
     var rbuf: [64 * 1024]u8 = undefined;
-    var reader = stream.reader(io, &rbuf);
-    const line = try reader.interface.takeDelimiterExclusive('\n');
+    const line = try readRequestLine(io, stream, &rbuf, deadline);
 
     return std.json.parseFromSliceLeaky(Response, allocator, line, .{
         .allocate = .alloc_always,
@@ -395,15 +499,12 @@ fn sendRaw(io: std.Io, allocator: std.mem.Allocator, socket_path: []const u8, li
     const stream = try connectWithRetry(io, socket_path);
     defer stream.close(io);
 
-    var wbuf: [4096]u8 = undefined;
-    var writer = stream.writer(io, &wbuf);
-    try writer.interface.writeAll(line);
-    try writer.interface.writeAll("\n");
-    try writer.interface.flush();
+    const deadline = ipc_timeout.toDeadline(io);
+    writeAllTimeout(io, stream, line, deadline) catch |err| return err;
+    writeAllTimeout(io, stream, "\n", deadline) catch |err| return err;
 
     var rbuf: [64 * 1024]u8 = undefined;
-    var reader = stream.reader(io, &rbuf);
-    const resp_line = try reader.interface.takeDelimiterExclusive('\n');
+    const resp_line = try readRequestLine(io, stream, &rbuf, deadline);
     return std.json.parseFromSliceLeaky(Response, allocator, resp_line, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
@@ -435,10 +536,13 @@ test "daemon serves requests over the unix socket" {
     var stop = std.atomic.Value(bool).init(false);
 
     const thread = try std.Thread.spawn(.{}, serverRun, .{ io, gpa, socket_path, lock_path, config_id, &orch, &mutex, &stop });
+    var server_joined = false;
     defer {
-        stop.store(true, .seq_cst);
-        requestShutdown(io, socket_path);
-        thread.join();
+        if (!server_joined) {
+            stop.store(true, .seq_cst);
+            requestShutdown(io, socket_path);
+            thread.join();
+        }
     }
 
     // Wait for the socket to be ready.
@@ -482,11 +586,39 @@ test "daemon serves requests over the unix socket" {
     const bad_action = try send(io, arena, socket_path, .{ .config_id = config_id, .action = "explode" });
     try std.testing.expectEqualStrings("invalid", bad_action.code);
 
-    // A silent client must not block the daemon: its read times out and the
-    // next request is still served.
+    // A trickling client must not prevent another request from being served.
     const addr = try std.Io.net.UnixAddress.init(socket_path);
-    const silent = try addr.connect(io);
-    defer silent.close(io);
-    const after_silent = try send(io, arena, socket_path, .{ .config_id = config_id, .action = "explode" });
-    try std.testing.expectEqualStrings("invalid", after_silent.code);
+    const trickler = try addr.connect(io);
+    var trickle_stop = std.atomic.Value(bool).init(false);
+    const Trickler = struct {
+        fn run(stream: std.Io.net.Stream, io_ctx: std.Io, stop_flag: *std.atomic.Value(bool)) void {
+            var wbuf: [16]u8 = undefined;
+            var writer = stream.writer(io_ctx, &wbuf);
+            var count: usize = 0;
+            while (!stop_flag.load(.acquire) and count < 100) : (count += 1) {
+                writer.interface.writeAll("x") catch return;
+                writer.interface.flush() catch return;
+                std.Io.sleep(io_ctx, std.Io.Duration.fromMilliseconds(20), .awake) catch return;
+            }
+        }
+    };
+    const trickler_thread = try std.Thread.spawn(.{}, Trickler.run, .{ trickler, io, &trickle_stop });
+    defer {
+        trickle_stop.store(true, .seq_cst);
+        trickler_thread.join();
+        trickler.close(io);
+    }
+    std.Io.sleep(io, std.Io.Duration.fromMilliseconds(20), .awake) catch {};
+
+    const after_trickle = try send(io, arena, socket_path, .{ .config_id = config_id, .action = "explode" });
+    try std.testing.expectEqualStrings("invalid", after_trickle.code);
+
+    // Shutdown must wake the active trickler and join the server promptly.
+    stop.store(true, .seq_cst);
+    const shutdown_started = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+    requestShutdown(io, socket_path);
+    thread.join();
+    server_joined = true;
+    const shutdown_elapsed = std.Io.Timestamp.now(io, .awake).toMilliseconds() - shutdown_started;
+    try std.testing.expect(shutdown_elapsed < 500);
 }
