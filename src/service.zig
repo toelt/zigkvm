@@ -21,6 +21,31 @@ pub fn validateSocketPath(path: []const u8) !void {
     _ = try std.Io.net.UnixAddress.init(path);
 }
 
+/// Darwin `struct xucred` returned by getsockopt(LOCAL_PEERCRED); see sys/ucred.h.
+const LocalPeerCred = extern struct {
+    version: u32,
+    uid: std.c.uid_t,
+    ngroups: i16,
+    groups: [16]std.c.gid_t,
+};
+
+const SOL_LOCAL: i32 = 0;
+const LOCAL_PEERCRED: u32 = 0x001;
+
+/// Verifies the connecting process runs under `expected_uid`. A failed or
+/// truncated credential probe returns false so callers reject the peer.
+fn peerMatchesUser(stream: std.Io.net.Stream, expected_uid: std.c.uid_t) bool {
+    var cred: LocalPeerCred = undefined;
+    var len: std.c.socklen_t = @sizeOf(LocalPeerCred);
+    if (std.c.getsockopt(stream.socket.handle, SOL_LOCAL, LOCAL_PEERCRED, &cred, &len) != 0) return false;
+    if (len < @sizeOf(LocalPeerCred)) return false;
+    return cred.version == 0 and cred.uid == expected_uid;
+}
+
+fn peerIsSameUser(stream: std.Io.net.Stream) bool {
+    return peerMatchesUser(stream, std.c.geteuid());
+}
+
 /// Versioned JSON-line IPC command accepted by the daemon.
 pub const Request = struct {
     version: i64 = 0,
@@ -352,6 +377,7 @@ fn removeStaleSocket(io: std.Io, socket_path: []const u8) !void {
         else => return err,
     };
     if (stat.kind != .unix_domain_socket) return error.InvalidSocket;
+    if (try locking.pathOwner(socket_path) != std.c.geteuid()) return error.NotOwner;
     try std.Io.Dir.deleteFileAbsolute(io, socket_path);
 }
 
@@ -366,6 +392,7 @@ fn secureSocket(io: std.Io, socket_path: []const u8) !void {
     const stat = try std.Io.Dir.statFile(std.Io.Dir.cwd(), io, socket_path, .{ .follow_symlinks = false });
     if (stat.kind != .unix_domain_socket) return error.InvalidSocket;
     if (stat.permissions.toMode() & 0o7777 != 0o600) return error.InsecureSocket;
+    if (try locking.pathOwner(socket_path) != std.c.geteuid()) return error.NotOwner;
 }
 
 /// Runs the daemon: acquires the single-instance lock, listens on `socket_path`
@@ -418,6 +445,12 @@ pub fn run(
         if (stop.load(.acquire) or pool.stopping.load(.acquire)) {
             stream.close(io);
             break;
+        }
+        // Authenticate the peer independently of the socket directory mode.
+        if (!peerIsSameUser(stream)) {
+            logStderr(io, "rejected IPC peer with unexpected credentials\n", .{});
+            stream.close(io);
+            continue;
         }
         if (!pool.assign(stream)) stream.close(io);
     }
@@ -475,6 +508,29 @@ test "socket path length is validated" {
     try std.testing.expectError(error.SocketPathTooLong, validateSocketPath(&too_long));
     try std.testing.expectError(error.SocketPathTooLong, validateSocketPath(""));
     try validateSocketPath("/tmp/zigkvm-test.sock");
+}
+
+test "peer credential probe requires the same user" {
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const path = try arena.print("/tmp/zkd-peer-{d}.sock", .{test_counter.fetchAdd(1, .monotonic)});
+    std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+    defer std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+
+    const addr = try std.Io.net.UnixAddress.init(path);
+    var server = try addr.listen(io, .{});
+    defer server.deinit(io);
+
+    const client = try addr.connect(io);
+    defer client.close(io);
+    const accepted = try server.accept(io);
+    defer accepted.close(io);
+
+    const self_uid = std.c.geteuid();
+    try std.testing.expect(peerMatchesUser(accepted, self_uid));
+    try std.testing.expect(!peerMatchesUser(accepted, self_uid +% 1));
 }
 
 test "stale socket cleanup rejects regular files" {

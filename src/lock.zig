@@ -7,26 +7,39 @@ pub const Lock = struct {
     io: std.Io,
     file: ?std.Io.File,
 
-    pub const AcquireError = error{Busy} || std.Io.Dir.CreateDirPathError || std.Io.File.OpenError || std.Io.File.SetPermissionsError;
+    /// Acquires the exclusive lock at `path`. Every acquisition re-asserts the
+    /// owner-only directory, and the opened file must still be the regular,
+    /// self-owned file named by `path`; otherwise this fails closed.
+    pub fn acquire(io: std.Io, path: []const u8) !Lock {
+        if (std.fs.path.dirname(path)) |dir| try ensurePrivateDir(io, dir);
 
-    pub fn acquire(io: std.Io, path: []const u8) AcquireError!Lock {
-        if (std.fs.path.dirname(path)) |dir| {
-            try std.Io.Dir.createDirPath(std.Io.Dir.cwd(), io, dir);
+        var attempt: usize = 0;
+        while (attempt < 2) : (attempt += 1) {
+            const file = std.Io.Dir.createFileAbsolute(io, path, .{
+                .lock = .exclusive,
+                .lock_nonblocking = true,
+                .truncate = false,
+                .permissions = std.Io.File.Permissions.fromMode(0o600),
+            }) catch |err| switch (err) {
+                error.WouldBlock => return error.Busy,
+                else => |e| return e,
+            };
+            verifyLockIdentity(io, file, path) catch |err| {
+                file.close(io);
+                switch (err) {
+                    // The path was replaced between create and verification;
+                    // retry once so the winner locks the current inode.
+                    error.LockReplaced => if (attempt + 1 < 2) continue else return err,
+                    else => return err,
+                }
+            };
+            file.setPermissions(io, std.Io.File.Permissions.fromMode(0o600)) catch |err| {
+                file.close(io);
+                return err;
+            };
+            return .{ .io = io, .file = file };
         }
-        const file = std.Io.Dir.createFileAbsolute(io, path, .{
-            .lock = .exclusive,
-            .lock_nonblocking = true,
-            .truncate = false,
-            .permissions = std.Io.File.Permissions.fromMode(0o600),
-        }) catch |err| switch (err) {
-            error.WouldBlock => return error.Busy,
-            else => |e| return e,
-        };
-        file.setPermissions(io, std.Io.File.Permissions.fromMode(0o600)) catch |err| {
-            file.close(io);
-            return err;
-        };
-        return .{ .io = io, .file = file };
+        return error.LockReplaced;
     }
 
     pub fn release(self: *Lock) void {
@@ -35,8 +48,42 @@ pub const Lock = struct {
     }
 };
 
+/// Fetches metadata without following a final symlink. Used for ownership
+/// checks that the portable Io.Stat does not expose.
+fn pathStatNoFollow(path: []const u8) !std.c.Stat {
+    var buf: [std.Io.Dir.max_path_bytes:0]u8 = undefined;
+    if (path.len >= buf.len) return error.NameTooLong;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    var st: std.c.Stat = undefined;
+    if (std.c.fstatat(std.c.AT.FDCWD, @ptrCast(&buf), &st, std.c.AT.SYMLINK_NOFOLLOW) != 0) return error.StatFailed;
+    return st;
+}
+
+/// Returns the uid owning `path` without following a final symlink.
+pub fn pathOwner(path: []const u8) !std.c.uid_t {
+    return (try pathStatNoFollow(path)).uid;
+}
+
+/// Ensures `file` (opened from `path`) is a regular file owned by this user
+/// and is still the file that `path` names, so an advisory lock on the fd
+/// cannot silently bind to a different inode than other processes probe.
+fn verifyLockIdentity(io: std.Io, file: std.Io.File, path: []const u8) !void {
+    const fd_stat = try file.stat(io);
+    if (fd_stat.kind != .file) return error.NotLockFile;
+
+    const path_stat = std.Io.Dir.statFile(std.Io.Dir.cwd(), io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return error.LockReplaced,
+        else => |e| return e,
+    };
+    if (path_stat.kind != .file) return error.NotLockFile;
+    if (path_stat.inode != fd_stat.inode) return error.LockReplaced;
+    if (try pathOwner(path) != std.c.geteuid()) return error.NotOwner;
+}
+
 /// Creates or secures a directory that must only be accessible by its owner.
-/// Symlinks and non-directory paths are rejected rather than followed.
+/// Symlinks, non-directory paths, and directories owned by another user are
+/// rejected rather than followed or accepted.
 pub fn ensurePrivateDir(io: std.Io, path: []const u8) !void {
     const initial: ?std.Io.File.Stat = std.Io.Dir.statFile(std.Io.Dir.cwd(), io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => null,
@@ -63,10 +110,12 @@ pub fn ensurePrivateDir(io: std.Io, path: []const u8) !void {
     const stat = try std.Io.Dir.statFile(std.Io.Dir.cwd(), io, path, .{ .follow_symlinks = false });
     if (stat.kind != .directory) return error.NotDir;
     if (stat.permissions.toMode() & 0o7777 != 0o700) return error.InsecureDirectory;
+    if (try pathOwner(path) != std.c.geteuid()) return error.NotOwner;
 }
 
 /// Returns true if another process currently holds the exclusive lock at `path`
-/// without creating the file as a side effect.
+/// without creating the file as a side effect. Unexpected probe errors are
+/// propagated so callers fail closed.
 pub fn isHeld(io: std.Io, path: []const u8) !bool {
     const file = std.Io.Dir.openFileAbsolute(io, path, .{
         .mode = .read_write,
@@ -77,7 +126,8 @@ pub fn isHeld(io: std.Io, path: []const u8) !bool {
         error.WouldBlock => return true,
         else => return err,
     };
-    file.close(io);
+    defer file.close(io);
+    try verifyLockIdentity(io, file, path);
     return false;
 }
 
@@ -101,6 +151,39 @@ test "ensurePrivateDir enforces owner-only permissions" {
     const stat = try std.Io.Dir.statFile(std.Io.Dir.cwd(), io, path, .{ .follow_symlinks = false });
     try std.testing.expect(stat.kind == .directory);
     try std.testing.expect((stat.permissions.toMode() & 0o7777) == 0o700);
+}
+
+test "ensurePrivateDir rejects symlinked directories" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const dir = try tempPath(gpa, "private-real");
+    defer gpa.free(dir);
+    const link = try tempPath(gpa, "private-link");
+    defer gpa.free(link);
+    try ensurePrivateDir(io, dir);
+    defer std.Io.Dir.deleteTree(std.Io.Dir.cwd(), io, dir) catch {};
+    try std.Io.Dir.symLinkAbsolute(io, dir, link, .{ .is_directory = true });
+    defer std.Io.Dir.deleteFileAbsolute(io, link) catch {};
+
+    try std.testing.expectError(error.NotDir, ensurePrivateDir(io, link));
+}
+
+test "lock paths reject symlinks" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const target = try tempPath(gpa, "lock-target");
+    defer gpa.free(target);
+    const link = try tempPath(gpa, "lock-link");
+    defer gpa.free(link);
+
+    var file = try std.Io.Dir.createFileAbsolute(io, target, .{});
+    file.close(io);
+    defer std.Io.Dir.deleteFileAbsolute(io, target) catch {};
+    try std.Io.Dir.symLinkAbsolute(io, target, link, .{});
+    defer std.Io.Dir.deleteFileAbsolute(io, link) catch {};
+
+    try std.testing.expectError(error.NotLockFile, Lock.acquire(io, link));
+    try std.testing.expectError(error.NotLockFile, isHeld(io, link));
 }
 
 test "isHeld propagates probe errors" {

@@ -309,7 +309,7 @@ pub const Orchestrator = struct {
         return std.Io.Timestamp.now(self.io, .real).toMilliseconds();
     }
 
-    fn acquireLock(self: *Orchestrator) locking.Lock.AcquireError!locking.Lock {
+    fn acquireLock(self: *Orchestrator) !locking.Lock {
         if (self.lock_path.len == 0) return .{ .io = self.io, .file = null };
         return locking.Lock.acquire(self.io, self.lock_path);
     }
