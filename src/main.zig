@@ -24,24 +24,28 @@ pub fn main(init: std.process.Init) !u8 {
 
     const cmd = args[1];
     if (std.mem.eql(u8, cmd, "discover")) {
-        const as_json = hasFlag(args[2..], "--json");
-        return discover(gpa, io, arena, as_json);
+        const options = parseCliOptions(args[2..], &.{.json}) catch |err| return cliArgumentError(io, err);
+        return discover(gpa, io, arena, options.json);
     }
     if (std.mem.eql(u8, cmd, "status")) {
-        return runStatus(gpa, io, arena, args[2..]);
+        const options = parseCliOptions(args[2..], &.{ .config, .json }) catch |err| return cliArgumentError(io, err);
+        return runStatus(gpa, io, arena, options);
     }
     if (std.mem.eql(u8, cmd, "switch")) {
-        if (args.len < 3) {
+        if (args.len < 3 or args[2].len == 0 or std.mem.startsWith(u8, args[2], "--")) {
             try stderrPrint(io, "usage: zigkvm switch <target-host> [--dry-run] [--only display,mouse,keyboard]\n", .{});
             return 2;
         }
-        return runOrchestrated(gpa, io, arena, .{ .target = args[2] }, args[3..]);
+        const options = parseCliOptions(args[3..], &.{ .dry_run, .only, .config, .json }) catch |err| return cliArgumentError(io, err);
+        return runOrchestrated(gpa, io, arena, .{ .target = args[2] }, options);
     }
     if (std.mem.eql(u8, cmd, "toggle")) {
-        return runOrchestrated(gpa, io, arena, .toggle, args[2..]);
+        const options = parseCliOptions(args[2..], &.{ .dry_run, .config, .json }) catch |err| return cliArgumentError(io, err);
+        return runOrchestrated(gpa, io, arena, .toggle, options);
     }
     if (std.mem.eql(u8, cmd, "daemon")) {
-        return runDaemon(gpa, io, arena, args[2..]);
+        const options = parseCliOptions(args[2..], &.{.config}) catch |err| return cliArgumentError(io, err);
+        return runDaemon(gpa, io, arena, options);
     }
     if (std.mem.eql(u8, cmd, "help") or std.mem.eql(u8, cmd, "-h") or std.mem.eql(u8, cmd, "--help")) return usage(io);
 
@@ -58,11 +62,94 @@ fn usage(io: std.Io) !u8 {
     return 2;
 }
 
-fn hasFlag(args: []const [:0]const u8, flag: []const u8) bool {
-    for (args) |a| {
-        if (std.mem.eql(u8, a, flag)) return true;
+const CliOptions = struct {
+    dry_run: bool = false,
+    json: bool = false,
+    config_path: ?[]const u8 = null,
+    only_raw: ?[]const u8 = null,
+};
+
+const CliFlag = enum { dry_run, only, config, json };
+const CliArgumentError = error{ UnknownFlag, MissingValue, DuplicateFlag, InvalidFlagValue, UnexpectedArgument };
+
+fn cliArgumentError(io: std.Io, err: CliArgumentError) !u8 {
+    try stderrPrint(io, "invalid arguments: {s}\n", .{@errorName(err)});
+    return 2;
+}
+
+fn cliFlagFromName(name: []const u8) ?CliFlag {
+    if (std.mem.eql(u8, name, "dry-run")) return .dry_run;
+    if (std.mem.eql(u8, name, "only")) return .only;
+    if (std.mem.eql(u8, name, "config")) return .config;
+    if (std.mem.eql(u8, name, "json")) return .json;
+    return null;
+}
+
+fn cliFlagAllowed(allowed: []const CliFlag, flag: CliFlag) bool {
+    for (allowed) |candidate| {
+        if (candidate == flag) return true;
     }
     return false;
+}
+
+fn cliFlagTakesValue(flag: CliFlag) bool {
+    return flag == .only or flag == .config;
+}
+
+/// Parses one command's flags without ignoring misspellings or malformed values.
+fn parseCliOptions(args: []const [:0]const u8, allowed: []const CliFlag) CliArgumentError!CliOptions {
+    var options: CliOptions = .{};
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg: []const u8 = args[i];
+        if (!std.mem.startsWith(u8, arg, "--")) return error.UnexpectedArgument;
+
+        const equals = std.mem.indexOfScalar(u8, arg, '=');
+        const name = if (equals) |index| arg[0..index] else arg;
+        if (name.len <= 2) return error.UnknownFlag;
+        const flag = cliFlagFromName(name[2..]) orelse return error.UnknownFlag;
+        if (!cliFlagAllowed(allowed, flag)) return error.UnknownFlag;
+
+        if (!cliFlagTakesValue(flag)) {
+            if (equals != null) return error.InvalidFlagValue;
+            switch (flag) {
+                .dry_run => {
+                    if (options.dry_run) return error.DuplicateFlag;
+                    options.dry_run = true;
+                },
+                .json => {
+                    if (options.json) return error.DuplicateFlag;
+                    options.json = true;
+                },
+                else => unreachable,
+            }
+            continue;
+        }
+
+        var value: []const u8 = undefined;
+        if (equals) |index| {
+            value = arg[index + 1 ..];
+        } else {
+            if (i + 1 >= args.len) return error.MissingValue;
+            i += 1;
+            value = args[i];
+            if (std.mem.startsWith(u8, value, "--")) return error.MissingValue;
+        }
+        if (value.len == 0) return error.MissingValue;
+
+        switch (flag) {
+            .only => {
+                if (options.only_raw != null) return error.DuplicateFlag;
+                options.only_raw = value;
+            },
+            .config => {
+                if (options.config_path != null) return error.DuplicateFlag;
+                options.config_path = value;
+            },
+            else => unreachable,
+        }
+    }
+    return options;
 }
 
 fn stdoutPrint(io: std.Io, comptime fmt: []const u8, args: anytype) !void {
@@ -141,11 +228,11 @@ const OrchestratedCommand = union(enum) {
     toggle,
 };
 
-fn runOrchestrated(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, cmd: OrchestratedCommand, flags: []const [:0]const u8) !u8 {
-    const dry_run = hasFlag(flags, "--dry-run");
-    const only_raw = flagValue(flags, "--only") orelse "";
-    const config_path = flagValue(flags, "--config") orelse "";
-    const as_json = hasFlag(flags, "--json");
+fn runOrchestrated(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, cmd: OrchestratedCommand, options: CliOptions) !u8 {
+    const dry_run = options.dry_run;
+    const only_raw = options.only_raw orelse "display,mouse,keyboard";
+    const config_path = options.config_path orelse "";
+    const as_json = options.json;
     const paths = config.sessionPaths(arena, io, config_path) catch |err| {
         try stderrPrint(io, "error: {s}\n", .{@errorName(err)});
         return 1;
@@ -213,20 +300,6 @@ fn loadOrchestrator(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io
     );
 }
 
-fn flagValue(args: []const [:0]const u8, name: []const u8) ?[]const u8 {
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        const a = args[i];
-        if (a.len > name.len and std.mem.eql(u8, a[0..name.len], name) and a[name.len] == '=') {
-            return a[name.len + 1 ..];
-        }
-        if (std.mem.eql(u8, a, name)) {
-            if (i + 1 < args.len) return args[i + 1];
-        }
-    }
-    return null;
-}
-
 fn printOperationRecord(io: std.Io, arena: std.mem.Allocator, rec: *const orchestrator.OperationRecord, as_json: bool) !void {
     if (as_json) {
         const json = try std.json.Stringify.valueAlloc(arena, rec.*, .{
@@ -284,9 +357,9 @@ const StatusReport = struct {
     state_error: ?[]const u8 = null,
 };
 
-fn runStatus(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, flags: []const [:0]const u8) !u8 {
-    const config_path = flagValue(flags, "--config") orelse "";
-    const as_json = hasFlag(flags, "--json");
+fn runStatus(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, options: CliOptions) !u8 {
+    const config_path = options.config_path orelse "";
+    const as_json = options.json;
     const paths = config.sessionPaths(arena, io, config_path) catch |err| {
         try stderrPrint(io, "error: {s}\n", .{@errorName(err)});
         return 1;
@@ -449,8 +522,8 @@ fn serverThread(args: ServerArgs) void {
     };
 }
 
-fn runDaemon(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, flags: []const [:0]const u8) !u8 {
-    const config_path = flagValue(flags, "--config") orelse "";
+fn runDaemon(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, options: CliOptions) !u8 {
+    const config_path = options.config_path orelse "";
     const paths = config.sessionPaths(arena, io, config_path) catch |err| {
         try stderrPrint(io, "error: {s}\n", .{@errorName(err)});
         return 1;
@@ -544,6 +617,36 @@ fn probeDevice(arena: std.mem.Allocator, io: std.Io, info: hid.DeviceInfo) !void
         return;
     };
     try stdoutPrint(io, "  Host: channel {d} of {d} (slot={d})\n", .{ host.current_channel, host.num_hosts, host.current_host });
+}
+
+test "CLI options accept valid values and reject malformed flags" {
+    const valid_args = [_][:0]const u8{ "--dry-run", "--only=display,mouse", "--config", "cfg.yaml", "--json" };
+    const options = try parseCliOptions(&valid_args, &.{ .dry_run, .only, .config, .json });
+    try std.testing.expect(options.dry_run);
+    try std.testing.expect(options.json);
+    try std.testing.expectEqualStrings("display,mouse", options.only_raw.?);
+    try std.testing.expectEqualStrings("cfg.yaml", options.config_path.?);
+
+    const unknown = [_][:0]const u8{"--dry-ru"};
+    try std.testing.expectError(error.UnknownFlag, parseCliOptions(&unknown, &.{.dry_run}));
+    const underscore = [_][:0]const u8{"--dry_run"};
+    try std.testing.expectError(error.UnknownFlag, parseCliOptions(&underscore, &.{.dry_run}));
+    const missing_only = [_][:0]const u8{"--only"};
+    try std.testing.expectError(error.MissingValue, parseCliOptions(&missing_only, &.{.only}));
+    const missing_config = [_][:0]const u8{ "--config", "--json" };
+    try std.testing.expectError(error.MissingValue, parseCliOptions(&missing_config, &.{ .config, .json }));
+    const empty_only = [_][:0]const u8{"--only="};
+    try std.testing.expectError(error.MissingValue, parseCliOptions(&empty_only, &.{.only}));
+    const duplicate_json = [_][:0]const u8{ "--json", "--json" };
+    try std.testing.expectError(error.DuplicateFlag, parseCliOptions(&duplicate_json, &.{.json}));
+    const duplicate_config = [_][:0]const u8{ "--config", "a", "--config=b" };
+    try std.testing.expectError(error.DuplicateFlag, parseCliOptions(&duplicate_config, &.{.config}));
+    const invalid_bool = [_][:0]const u8{"--json=true"};
+    try std.testing.expectError(error.InvalidFlagValue, parseCliOptions(&invalid_bool, &.{.json}));
+    const positional = [_][:0]const u8{"host"};
+    try std.testing.expectError(error.UnexpectedArgument, parseCliOptions(&positional, &.{.json}));
+    const disallowed = [_][:0]const u8{ "--only", "display" };
+    try std.testing.expectError(error.UnknownFlag, parseCliOptions(&disallowed, &.{.json}));
 }
 
 test "display json serialization omits null optionals" {

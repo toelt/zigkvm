@@ -2,7 +2,7 @@ const std = @import("std");
 const orchestrator = @import("orchestrator.zig");
 const locking = @import("lock.zig");
 
-pub const protocol_version: i64 = 2;
+pub const protocol_version: i64 = 3;
 
 /// How long the daemon waits for a connected client to send its request line.
 const request_read_timeout: std.Io.Timeout = .{
@@ -21,6 +21,55 @@ pub const Request = struct {
     only: []const orchestrator.Component = &.{},
     dry_run: bool = false,
 };
+
+/// Optional wire fields let the decoder distinguish missing values from explicit
+/// false/empty values before constructing the concrete request used by the daemon.
+const RequestMessage = struct {
+    version: ?i64 = null,
+    config_id: ?[]const u8 = null,
+    action: ?[]const u8 = null,
+    target_host: ?[]const u8 = null,
+    only: ?[]const orchestrator.Component = null,
+    dry_run: ?bool = null,
+};
+
+fn parseRequest(allocator: std.mem.Allocator, line: []const u8) !Request {
+    const msg = try std.json.parseFromSliceLeaky(RequestMessage, allocator, line, .{
+        .allocate = .alloc_always,
+        .ignore_unknown_fields = false,
+        .duplicate_field_behavior = .@"error",
+    });
+
+    const action = msg.action orelse return error.MissingField;
+    const is_toggle = std.mem.eql(u8, action, "toggle");
+    const is_switch = std.mem.eql(u8, action, "switch");
+    if (!is_toggle and !is_switch) return error.UnknownAction;
+
+    const dry_run = msg.dry_run orelse return error.MissingField;
+    const version = msg.version orelse return error.MissingField;
+    const config_id = msg.config_id orelse return error.MissingField;
+
+    var target_host: []const u8 = "";
+    var only: []const orchestrator.Component = &.{};
+    if (is_switch) {
+        target_host = msg.target_host orelse return error.MissingField;
+        if (target_host.len == 0) return error.MissingField;
+        only = msg.only orelse return error.MissingField;
+        try orchestrator.validateComponents(only);
+    } else {
+        target_host = msg.target_host orelse "";
+        only = msg.only orelse &.{};
+    }
+
+    return .{
+        .version = version,
+        .config_id = config_id,
+        .action = action,
+        .target_host = target_host,
+        .only = only,
+        .dry_run = dry_run,
+    };
+}
 
 /// Response returned by the daemon for a Request.
 pub const Response = struct {
@@ -127,11 +176,9 @@ fn handleConnection(ctx: ConnContext, stream: std.Io.net.Stream) void {
     defer conn_arena_state.deinit();
     const conn_arena = conn_arena_state.allocator();
 
-    const req = std.json.parseFromSliceLeaky(Request, conn_arena, line, .{
-        .allocate = .alloc_always,
-        .ignore_unknown_fields = true,
-    }) catch {
-        writeResponse(ctx.io, ctx.gpa, stream, .{ .@"error" = "invalid request", .code = "invalid" });
+    const req = parseRequest(conn_arena, line) catch |err| {
+        const message = if (err == error.UnknownAction) "unknown action" else "invalid request";
+        writeResponse(ctx.io, ctx.gpa, stream, .{ .@"error" = message, .code = "invalid" });
         return;
     };
 
@@ -303,16 +350,26 @@ test "request/response json round-trip" {
         .dry_run = true,
     };
     const json = try std.json.Stringify.valueAlloc(a, req, .{});
-    const parsed = try std.json.parseFromSliceLeaky(Request, a, json, .{
-        .allocate = .alloc_always,
-        .ignore_unknown_fields = true,
-    });
+    const parsed = try parseRequest(a, json);
     try std.testing.expectEqual(protocol_version, parsed.version);
     try std.testing.expectEqualStrings("/configs/work.yaml", parsed.config_id);
     try std.testing.expectEqualStrings("switch", parsed.action);
     try std.testing.expectEqualStrings("macbook", parsed.target_host);
     try std.testing.expectEqual(@as(usize, 2), parsed.only.len);
     try std.testing.expect(parsed.dry_run);
+}
+
+test "request parser rejects unknown, missing, and duplicate values" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try std.testing.expectError(error.UnknownField, parseRequest(a, "{\"version\":3,\"config_id\":\"/configs/work.yaml\",\"action\":\"switch\",\"target_host\":\"macbook\",\"only\":[\"display\"],\"dry_run\":true,\"onyl\":[]}"));
+    try std.testing.expectError(error.MissingField, parseRequest(a, "{\"version\":3,\"config_id\":\"/configs/work.yaml\",\"action\":\"switch\",\"target_host\":\"macbook\",\"only\":[\"display\"]}"));
+    try std.testing.expectError(error.MissingField, parseRequest(a, "{\"version\":3,\"config_id\":\"/configs/work.yaml\",\"action\":\"switch\",\"target_host\":\"macbook\",\"dry_run\":true}"));
+    try std.testing.expectError(error.DuplicateField, parseRequest(a, "{\"version\":3,\"config_id\":\"/configs/work.yaml\",\"action\":\"toggle\",\"dry_run\":true,\"dry_run\":false}"));
+    try std.testing.expectError(error.EmptyComponentList, parseRequest(a, "{\"version\":3,\"config_id\":\"/configs/work.yaml\",\"action\":\"switch\",\"target_host\":\"macbook\",\"only\":[],\"dry_run\":true}"));
+    try std.testing.expectError(error.DuplicateComponent, parseRequest(a, "{\"version\":3,\"config_id\":\"/configs/work.yaml\",\"action\":\"switch\",\"target_host\":\"macbook\",\"only\":[\"display\",\"display\"],\"dry_run\":true}"));
 }
 
 var test_counter: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
@@ -397,17 +454,26 @@ test "daemon serves requests over the unix socket" {
     try std.testing.expect(ready);
 
     // Unknown target -> invalid, without touching hardware.
-    const resp = try send(io, arena, socket_path, .{ .config_id = config_id, .action = "switch", .target_host = "bogus" });
+    const resp = try send(io, arena, socket_path, .{ .config_id = config_id, .action = "switch", .target_host = "bogus", .only = &.{.display}, .dry_run = true });
     try std.testing.expectEqualStrings("invalid", resp.code);
     try std.testing.expectEqualStrings("InvalidTarget", resp.@"error");
     try std.testing.expect(resp.record == null);
 
     // Unsupported protocol version -> invalid.
-    const bad_version = try sendRaw(io, arena, socket_path, "{\"version\":999,\"action\":\"toggle\"}");
+    const bad_version = try sendRaw(io, arena, socket_path, "{\"version\":999,\"action\":\"toggle\",\"dry_run\":false}");
     try std.testing.expectEqualStrings("invalid", bad_version.code);
 
+    // Unknown fields and missing safety-critical fields are rejected before execution.
+    const unknown_field = try sendRaw(io, arena, socket_path, "{\"version\":3,\"config_id\":\"/configs/test.yaml\",\"action\":\"switch\",\"target_host\":\"b\",\"only\":[\"display\"],\"dry_run\":true,\"dry-run\":true}");
+    try std.testing.expectEqualStrings("invalid", unknown_field.code);
+    try std.testing.expectEqualStrings("invalid request", unknown_field.@"error");
+    try std.testing.expect(unknown_field.record == null);
+    const missing_dry_run = try sendRaw(io, arena, socket_path, "{\"version\":3,\"config_id\":\"/configs/test.yaml\",\"action\":\"toggle\"}");
+    try std.testing.expectEqualStrings("invalid", missing_dry_run.code);
+    try std.testing.expect(missing_dry_run.record == null);
+
     // A request for another configuration must not execute on this daemon.
-    const wrong_config = try sendRaw(io, arena, socket_path, "{\"version\":2,\"config_id\":\"/configs/other.yaml\",\"action\":\"toggle\"}");
+    const wrong_config = try sendRaw(io, arena, socket_path, "{\"version\":3,\"config_id\":\"/configs/other.yaml\",\"action\":\"toggle\",\"dry_run\":false}");
     try std.testing.expectEqualStrings("invalid", wrong_config.code);
     try std.testing.expectEqualStrings("configuration mismatch", wrong_config.@"error");
     try std.testing.expect(wrong_config.record == null);

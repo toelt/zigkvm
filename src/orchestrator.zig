@@ -59,15 +59,25 @@ fn contains(list: []const Component, c: Component) bool {
     return false;
 }
 
+pub fn validateComponents(components: []const Component) !void {
+    if (components.len == 0) return error.EmptyComponentList;
+    for (components, 0..) |component, index| {
+        for (components[0..index]) |previous| {
+            if (component == previous) return error.DuplicateComponent;
+        }
+    }
+}
+
 pub fn parseComponents(arena: std.mem.Allocator, raw: []const u8) ![]const Component {
-    if (std.mem.trim(u8, raw, " \t").len == 0) return &.{};
+    if (std.mem.trim(u8, raw, " \t").len == 0) return error.EmptyComponentList;
     var out = std.ArrayList(Component).empty;
     var it = std.mem.splitScalar(u8, raw, ',');
     while (it.next()) |part| {
         const s = std.mem.trim(u8, part, " \t");
-        if (s.len == 0) continue;
+        if (s.len == 0) return error.InvalidComponent;
         const c = std.meta.stringToEnum(Component, s) orelse return error.InvalidComponent;
-        if (!contains(out.items, c)) try out.append(arena, c);
+        if (contains(out.items, c)) return error.DuplicateComponent;
+        try out.append(arena, c);
     }
     return out.items;
 }
@@ -435,6 +445,20 @@ fn tempPath(allocator: std.mem.Allocator, name: []const u8) ![]const u8 {
     const tmp = std.c.getenv("TMPDIR") orelse "/tmp";
     const n = test_counter.fetchAdd(1, .monotonic);
     return allocator.print("{s}/zigkvm-test-{d}-{s}", .{ std.mem.span(tmp), n, name });
+}
+
+test "component lists reject empty, malformed, and duplicate entries" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const components = try parseComponents(allocator, "display, mouse,keyboard");
+    try std.testing.expectEqual(@as(usize, 3), components.len);
+    try std.testing.expectError(error.EmptyComponentList, parseComponents(allocator, "  "));
+    try std.testing.expectError(error.InvalidComponent, parseComponents(allocator, "display,,mouse"));
+    try std.testing.expectError(error.InvalidComponent, parseComponents(allocator, "display,"));
+    try std.testing.expectError(error.InvalidComponent, parseComponents(allocator, "display,unknown"));
+    try std.testing.expectError(error.DuplicateComponent, parseComponents(allocator, "display,display"));
 }
 
 test "state round-trips through saveState/loadState" {
