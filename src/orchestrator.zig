@@ -44,6 +44,9 @@ pub const OperationRecord = struct {
     in_progress: bool,
     components: [3]ComponentResult,
     err: []const u8 = "",
+    /// Non-empty when the operation outcome could not be persisted. Device
+    /// state is still governed by `overall`; only the on-disk record is missing.
+    state_error: ?[]const u8 = null,
 };
 
 var op_counter: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
@@ -195,6 +198,9 @@ pub const Orchestrator = struct {
 
         if (dry_run) return self.finalize(rec, .dry_run, null);
 
+        // Before touching hardware, make sure the operation can be recorded.
+        // Nothing has been sent to a device yet, so fail the operation rather
+        // than switching without any persistent evidence.
         try self.saveState(rec);
 
         var any_succeeded = false;
@@ -205,7 +211,7 @@ pub const Orchestrator = struct {
                 const overall: OverallStatus = if (rec.components[idx(.display)].status == .uncertain) .uncertain else .failed;
                 return self.finalize(rec, overall, err);
             };
-            try self.saveState(rec);
+            self.persistState(rec);
             any_succeeded = true;
         }
 
@@ -216,7 +222,7 @@ pub const Orchestrator = struct {
                 mouse_session = null;
                 return self.finalize(rec, overallAfterFailure(rec, .mouse, any_succeeded), err);
             };
-            try self.saveState(rec);
+            self.persistState(rec);
             any_succeeded = true;
         }
 
@@ -227,7 +233,7 @@ pub const Orchestrator = struct {
                 keyboard_session = null;
                 return self.finalize(rec, overallAfterFailure(rec, .keyboard, any_succeeded), err);
             };
-            try self.saveState(rec);
+            self.persistState(rec);
             any_succeeded = true;
         }
 
@@ -293,7 +299,9 @@ pub const Orchestrator = struct {
         rec.in_progress = false;
         rec.finished_at = self.nowMs();
         if (err) |e| rec.err = @errorName(e);
-        if (!rec.dry_run) try self.saveState(rec);
+        // The operation outcome is already decided; a persistence failure is
+        // reported on the record instead of discarding it.
+        if (!rec.dry_run) self.persistState(rec);
         return rec;
     }
 
@@ -308,6 +316,18 @@ pub const Orchestrator = struct {
 
     fn saveState(self: *Orchestrator, rec: *const OperationRecord) !void {
         self.writeState(rec) catch return error.StatePersistence;
+    }
+
+    /// Persists progress without aborting the operation: a switch already in
+    /// flight should finish even if the state file cannot be updated.
+    fn persistState(self: *Orchestrator, rec: *OperationRecord) void {
+        self.saveState(rec) catch |err| {
+            if (rec.state_error == null) rec.state_error = @errorName(err);
+            if (@import("builtin").is_test) return;
+            var buf: [256]u8 = undefined;
+            const s = std.fmt.bufPrint(&buf, "state persistence error ({s}): {s}\n", .{ self.state_path, @errorName(err) }) catch return;
+            std.Io.File.stderr().writeStreamingAll(self.io, s) catch {};
+        };
     }
 
     fn writeState(self: *Orchestrator, rec: *const OperationRecord) !void {
@@ -425,19 +445,22 @@ fn overallAfterFailure(rec: *OperationRecord, comp: Component, any_succeeded: bo
 
 /// Maps an operation outcome to the wire error code shared by the IPC protocol
 /// and the CLI exit-code contract.
-/// "" | "invalid" | "preflight" | "busy" | "partial" | "uncertain" | "failed"
+/// "" | "invalid" | "preflight" | "busy" | "partial" | "uncertain" | "state" | "failed"
 pub fn classify(rec: ?*const OperationRecord, err: ?anyerror) []const u8 {
     if (err) |e| {
         return switch (e) {
             error.InvalidTarget, error.MixedState => "invalid",
             error.Busy => "busy",
-            error.WriteUncertain, error.StatePersistence => "uncertain",
+            error.WriteUncertain => "uncertain",
+            // A pre-write persistence failure happens before any device write,
+            // so the device state is known and not uncertain.
+            error.StatePersistence => "failed",
             else => "failed",
         };
     }
     const r = rec orelse return "failed";
     return switch (r.overall) {
-        .dry_run, .completed_submission => "",
+        .dry_run, .completed_submission => if (r.state_error != null) "state" else "",
         .uncertain => "uncertain",
         .partial => "partial",
         .failed => if (isPreflightFailure(r)) "preflight" else "failed",
@@ -554,6 +577,49 @@ test "state persistence failures are surfaced" {
         .components = .{ .{}, .{}, .{} },
     };
     try std.testing.expectError(error.StatePersistence, orch.saveState(rec));
+}
+
+test "post-switch state failure keeps the record and reports a state error" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const parent = try tempPath(gpa, "state-finalize-not-directory");
+    defer gpa.free(parent);
+    var file = try std.Io.Dir.createFileAbsolute(io, parent, .{});
+    file.close(io);
+    defer std.Io.Dir.deleteFileAbsolute(io, parent) catch {};
+
+    const state_path = try std.fs.path.join(gpa, &.{ parent, "state.json" });
+    defer gpa.free(state_path);
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cfg = try arena.create(config.Config);
+    cfg.* = .{};
+    var orch = Orchestrator.init(cfg, gpa, arena, io, state_path, "");
+    defer orch.deinit();
+
+    const rec = try arena.create(OperationRecord);
+    rec.* = .{
+        .operation_id = "op-state-finalize",
+        .local_host = "a",
+        .target_host = "b",
+        .dry_run = false,
+        .only = &.{},
+        .overall = .failed,
+        .in_progress = true,
+        .components = .{ .{}, .{}, .{} },
+    };
+
+    const out = try orch.finalize(rec, .completed_submission, null);
+    try std.testing.expect(!out.in_progress);
+    try std.testing.expectEqual(OverallStatus.completed_submission, out.overall);
+    try std.testing.expectEqualStrings("StatePersistence", out.state_error.?);
+    try std.testing.expectEqualStrings("state", classify(out, null));
+}
+
+test "pre-write persistence failure is not device uncertainty" {
+    try std.testing.expectEqualStrings("failed", classify(null, error.StatePersistence));
+    try std.testing.expectEqualStrings("uncertain", classify(null, error.WriteUncertain));
 }
 
 test "toggle acquires operation lock before peripheral validation" {

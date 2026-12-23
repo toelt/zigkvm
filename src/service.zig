@@ -2,7 +2,7 @@ const std = @import("std");
 const orchestrator = @import("orchestrator.zig");
 const locking = @import("lock.zig");
 
-pub const protocol_version: i64 = 3;
+pub const protocol_version: i64 = 4;
 
 /// Bounds each complete request or response exchange, including trickled input.
 const ipc_timeout: std.Io.Timeout = .{
@@ -241,7 +241,7 @@ fn handleConnection(ctx: ConnContext, stream: std.Io.net.Stream) void {
             if (ctx.orch.toggle(req.dry_run)) |rec| {
                 resp.record = rec.*;
                 resp.code = orchestrator.classify(rec, null);
-                if (resp.code.len > 0) resp.@"error" = rec.err;
+                if (resp.code.len > 0) resp.@"error" = if (rec.err.len > 0) rec.err else (rec.state_error orelse "");
             } else |err| {
                 resp.@"error" = @errorName(err);
                 resp.code = orchestrator.classify(null, err);
@@ -250,7 +250,7 @@ fn handleConnection(ctx: ConnContext, stream: std.Io.net.Stream) void {
             if (ctx.orch.switchHost(req.target_host, req.only, req.dry_run)) |rec| {
                 resp.record = rec.*;
                 resp.code = orchestrator.classify(rec, null);
-                if (resp.code.len > 0) resp.@"error" = rec.err;
+                if (resp.code.len > 0) resp.@"error" = if (rec.err.len > 0) rec.err else (rec.state_error orelse "");
             } else |err| {
                 resp.@"error" = @errorName(err);
                 resp.code = orchestrator.classify(null, err);
@@ -517,12 +517,12 @@ test "request parser rejects unknown, missing, and duplicate values" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    try std.testing.expectError(error.UnknownField, parseRequest(a, "{\"version\":3,\"config_id\":\"/configs/work.yaml\",\"action\":\"switch\",\"target_host\":\"macbook\",\"only\":[\"display\"],\"dry_run\":true,\"onyl\":[]}"));
-    try std.testing.expectError(error.MissingField, parseRequest(a, "{\"version\":3,\"config_id\":\"/configs/work.yaml\",\"action\":\"switch\",\"target_host\":\"macbook\",\"only\":[\"display\"]}"));
-    try std.testing.expectError(error.MissingField, parseRequest(a, "{\"version\":3,\"config_id\":\"/configs/work.yaml\",\"action\":\"switch\",\"target_host\":\"macbook\",\"dry_run\":true}"));
-    try std.testing.expectError(error.DuplicateField, parseRequest(a, "{\"version\":3,\"config_id\":\"/configs/work.yaml\",\"action\":\"toggle\",\"dry_run\":true,\"dry_run\":false}"));
-    try std.testing.expectError(error.EmptyComponentList, parseRequest(a, "{\"version\":3,\"config_id\":\"/configs/work.yaml\",\"action\":\"switch\",\"target_host\":\"macbook\",\"only\":[],\"dry_run\":true}"));
-    try std.testing.expectError(error.DuplicateComponent, parseRequest(a, "{\"version\":3,\"config_id\":\"/configs/work.yaml\",\"action\":\"switch\",\"target_host\":\"macbook\",\"only\":[\"display\",\"display\"],\"dry_run\":true}"));
+    try std.testing.expectError(error.UnknownField, parseRequest(a, "{\"version\":4,\"config_id\":\"/configs/work.yaml\",\"action\":\"switch\",\"target_host\":\"macbook\",\"only\":[\"display\"],\"dry_run\":true,\"onyl\":[]}"));
+    try std.testing.expectError(error.MissingField, parseRequest(a, "{\"version\":4,\"config_id\":\"/configs/work.yaml\",\"action\":\"switch\",\"target_host\":\"macbook\",\"only\":[\"display\"]}"));
+    try std.testing.expectError(error.MissingField, parseRequest(a, "{\"version\":4,\"config_id\":\"/configs/work.yaml\",\"action\":\"switch\",\"target_host\":\"macbook\",\"dry_run\":true}"));
+    try std.testing.expectError(error.DuplicateField, parseRequest(a, "{\"version\":4,\"config_id\":\"/configs/work.yaml\",\"action\":\"toggle\",\"dry_run\":true,\"dry_run\":false}"));
+    try std.testing.expectError(error.EmptyComponentList, parseRequest(a, "{\"version\":4,\"config_id\":\"/configs/work.yaml\",\"action\":\"switch\",\"target_host\":\"macbook\",\"only\":[],\"dry_run\":true}"));
+    try std.testing.expectError(error.DuplicateComponent, parseRequest(a, "{\"version\":4,\"config_id\":\"/configs/work.yaml\",\"action\":\"switch\",\"target_host\":\"macbook\",\"only\":[\"display\",\"display\"],\"dry_run\":true}"));
 }
 
 var test_counter: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
@@ -620,16 +620,16 @@ test "daemon serves requests over the unix socket" {
     try std.testing.expectEqualStrings("invalid", bad_version.code);
 
     // Unknown fields and missing safety-critical fields are rejected before execution.
-    const unknown_field = try sendRaw(io, arena, socket_path, "{\"version\":3,\"config_id\":\"/configs/test.yaml\",\"action\":\"switch\",\"target_host\":\"b\",\"only\":[\"display\"],\"dry_run\":true,\"dry-run\":true}");
+    const unknown_field = try sendRaw(io, arena, socket_path, "{\"version\":4,\"config_id\":\"/configs/test.yaml\",\"action\":\"switch\",\"target_host\":\"b\",\"only\":[\"display\"],\"dry_run\":true,\"dry-run\":true}");
     try std.testing.expectEqualStrings("invalid", unknown_field.code);
     try std.testing.expectEqualStrings("invalid request", unknown_field.@"error");
     try std.testing.expect(unknown_field.record == null);
-    const missing_dry_run = try sendRaw(io, arena, socket_path, "{\"version\":3,\"config_id\":\"/configs/test.yaml\",\"action\":\"toggle\"}");
+    const missing_dry_run = try sendRaw(io, arena, socket_path, "{\"version\":4,\"config_id\":\"/configs/test.yaml\",\"action\":\"toggle\"}");
     try std.testing.expectEqualStrings("invalid", missing_dry_run.code);
     try std.testing.expect(missing_dry_run.record == null);
 
     // A request for another configuration must not execute on this daemon.
-    const wrong_config = try sendRaw(io, arena, socket_path, "{\"version\":3,\"config_id\":\"/configs/other.yaml\",\"action\":\"toggle\",\"dry_run\":false}");
+    const wrong_config = try sendRaw(io, arena, socket_path, "{\"version\":4,\"config_id\":\"/configs/other.yaml\",\"action\":\"toggle\",\"dry_run\":false}");
     try std.testing.expectEqualStrings("invalid", wrong_config.code);
     try std.testing.expectEqualStrings("configuration mismatch", wrong_config.@"error");
     try std.testing.expect(wrong_config.record == null);

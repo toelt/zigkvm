@@ -172,6 +172,7 @@ fn exitCodeFor(code: []const u8) u8 {
     if (std.mem.eql(u8, code, "busy")) return 4;
     if (std.mem.eql(u8, code, "partial")) return 5;
     if (std.mem.eql(u8, code, "uncertain")) return 6;
+    if (std.mem.eql(u8, code, "state")) return 7;
     return 1;
 }
 
@@ -291,6 +292,7 @@ fn runOrchestrated(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator,
     try printOperationRecord(io, arena, rec, as_json);
     const code = orchestrator.classify(rec, null);
     if (code.len > 0 and rec.err.len > 0) try stderrPrint(io, "error: {s}\n", .{rec.err});
+    if (rec.state_error) |e| try stderrPrint(io, "error: state persistence failed: {s}\n", .{e});
     return exitCodeFor(code);
 }
 
@@ -336,6 +338,7 @@ fn printOperation(io: std.Io, rec: *const orchestrator.OperationRecord) !void {
         if (comp.err.len > 0) try stdoutPrint(io, "  err={s}", .{comp.err});
         try stdoutPrint(io, "\n", .{});
     }
+    if (rec.state_error) |e| try stdoutPrint(io, "  state_error: {s}\n", .{e});
 }
 
 // --- status ---
