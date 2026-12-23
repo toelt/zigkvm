@@ -2,7 +2,7 @@ const std = @import("std");
 const orchestrator = @import("orchestrator.zig");
 const locking = @import("lock.zig");
 
-pub const protocol_version: i64 = 1;
+pub const protocol_version: i64 = 2;
 
 /// How long the daemon waits for a connected client to send its request line.
 const request_read_timeout: std.Io.Timeout = .{
@@ -15,6 +15,7 @@ const request_read_timeout: std.Io.Timeout = .{
 /// Versioned JSON-line IPC command accepted by the daemon.
 pub const Request = struct {
     version: i64 = 0,
+    config_id: []const u8 = "",
     action: []const u8 = "",
     target_host: []const u8 = "",
     only: []const orchestrator.Component = &.{},
@@ -31,6 +32,7 @@ pub const Response = struct {
 const ConnContext = struct {
     io: std.Io,
     gpa: std.mem.Allocator,
+    config_id: []const u8,
     orch: *orchestrator.Orchestrator,
     mutex: *std.Io.Mutex,
 };
@@ -138,6 +140,11 @@ fn handleConnection(ctx: ConnContext, stream: std.Io.net.Stream) void {
         return;
     }
 
+    if (!std.mem.eql(u8, req.config_id, ctx.config_id)) {
+        writeResponse(ctx.io, ctx.gpa, stream, .{ .@"error" = "configuration mismatch", .code = "invalid" });
+        return;
+    }
+
     const is_toggle = std.mem.eql(u8, req.action, "toggle");
     const is_switch = std.mem.eql(u8, req.action, "switch");
     if (!is_toggle and !is_switch) {
@@ -186,6 +193,7 @@ pub fn run(
     gpa: std.mem.Allocator,
     socket_path: []const u8,
     lock_path: []const u8,
+    config_id: []const u8,
     orch: *orchestrator.Orchestrator,
     mutex: *std.Io.Mutex,
     stop: *std.atomic.Value(bool),
@@ -215,7 +223,7 @@ pub fn run(
         .{},
     ) catch {};
 
-    const ctx = ConnContext{ .io = io, .gpa = gpa, .orch = orch, .mutex = mutex };
+    const ctx = ConnContext{ .io = io, .gpa = gpa, .config_id = config_id, .orch = orch, .mutex = mutex };
     while (!stop.load(.acquire)) {
         const stream = server.accept(io) catch |err| {
             if (stop.load(.acquire)) break;
@@ -288,6 +296,7 @@ test "request/response json round-trip" {
 
     const req = Request{
         .version = protocol_version,
+        .config_id = "/configs/work.yaml",
         .action = "switch",
         .target_host = "macbook",
         .only = &.{ .display, .mouse },
@@ -299,6 +308,7 @@ test "request/response json round-trip" {
         .ignore_unknown_fields = true,
     });
     try std.testing.expectEqual(protocol_version, parsed.version);
+    try std.testing.expectEqualStrings("/configs/work.yaml", parsed.config_id);
     try std.testing.expectEqualStrings("switch", parsed.action);
     try std.testing.expectEqualStrings("macbook", parsed.target_host);
     try std.testing.expectEqual(@as(usize, 2), parsed.only.len);
@@ -312,11 +322,12 @@ fn serverRun(
     gpa: std.mem.Allocator,
     socket_path: []const u8,
     lock_path: []const u8,
+    config_id: []const u8,
     orch: *orchestrator.Orchestrator,
     mutex: *std.Io.Mutex,
     stop: *std.atomic.Value(bool),
 ) void {
-    run(io, gpa, socket_path, lock_path, orch, mutex, stop) catch |err| {
+    run(io, gpa, socket_path, lock_path, config_id, orch, mutex, stop) catch |err| {
         var buf: [256]u8 = undefined;
         const s = std.fmt.bufPrint(&buf, "serverRun failed: {s}\n", .{@errorName(err)}) catch return;
         std.Io.File.stderr().writeStreamingAll(io, s) catch {};
@@ -357,6 +368,7 @@ test "daemon serves requests over the unix socket" {
 
     const socket_path = try std.fs.path.join(arena, &.{ dir_path, "daemon.sock" });
     const lock_path = try std.fs.path.join(arena, &.{ dir_path, "daemon.lock" });
+    const config_id = "/configs/test.yaml";
 
     const cfg = try arena.create(config_mod.Config);
     cfg.* = .{ .local_host = "a" };
@@ -365,7 +377,7 @@ test "daemon serves requests over the unix socket" {
     var mutex: std.Io.Mutex = .init;
     var stop = std.atomic.Value(bool).init(false);
 
-    const thread = try std.Thread.spawn(.{}, serverRun, .{ io, gpa, socket_path, lock_path, &orch, &mutex, &stop });
+    const thread = try std.Thread.spawn(.{}, serverRun, .{ io, gpa, socket_path, lock_path, config_id, &orch, &mutex, &stop });
     defer {
         stop.store(true, .seq_cst);
         requestShutdown(io, socket_path);
@@ -385,7 +397,7 @@ test "daemon serves requests over the unix socket" {
     try std.testing.expect(ready);
 
     // Unknown target -> invalid, without touching hardware.
-    const resp = try send(io, arena, socket_path, .{ .action = "switch", .target_host = "bogus" });
+    const resp = try send(io, arena, socket_path, .{ .config_id = config_id, .action = "switch", .target_host = "bogus" });
     try std.testing.expectEqualStrings("invalid", resp.code);
     try std.testing.expectEqualStrings("InvalidTarget", resp.@"error");
     try std.testing.expect(resp.record == null);
@@ -394,8 +406,14 @@ test "daemon serves requests over the unix socket" {
     const bad_version = try sendRaw(io, arena, socket_path, "{\"version\":999,\"action\":\"toggle\"}");
     try std.testing.expectEqualStrings("invalid", bad_version.code);
 
+    // A request for another configuration must not execute on this daemon.
+    const wrong_config = try sendRaw(io, arena, socket_path, "{\"version\":2,\"config_id\":\"/configs/other.yaml\",\"action\":\"toggle\"}");
+    try std.testing.expectEqualStrings("invalid", wrong_config.code);
+    try std.testing.expectEqualStrings("configuration mismatch", wrong_config.@"error");
+    try std.testing.expect(wrong_config.record == null);
+
     // Unknown action -> invalid.
-    const bad_action = try send(io, arena, socket_path, .{ .action = "explode" });
+    const bad_action = try send(io, arena, socket_path, .{ .config_id = config_id, .action = "explode" });
     try std.testing.expectEqualStrings("invalid", bad_action.code);
 
     // A silent client must not block the daemon: its read times out and the
@@ -403,6 +421,6 @@ test "daemon serves requests over the unix socket" {
     const addr = try std.Io.net.UnixAddress.init(socket_path);
     const silent = try addr.connect(io);
     defer silent.close(io);
-    const after_silent = try send(io, arena, socket_path, .{ .action = "explode" });
+    const after_silent = try send(io, arena, socket_path, .{ .config_id = config_id, .action = "explode" });
     try std.testing.expectEqualStrings("invalid", after_silent.code);
 }

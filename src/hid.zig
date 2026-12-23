@@ -129,7 +129,8 @@ pub const Device = struct {
     }
 
     pub fn read(self: *Device, timeout_ms: u32) ![]const u8 {
-        var waited: u32 = 0;
+        const started = try monotonicMilliseconds();
+        const timeout: u64 = timeout_ms;
         while (true) {
             if (self.closed.load(.acquire)) return error.DeviceClosed;
             if (self.removed.load(.acquire)) return error.DeviceRemoved;
@@ -144,11 +145,13 @@ pub const Device = struct {
                 if (report.len >= 1 and (report[0] == 0x11 or report[0] == 0x10)) {
                     return report;
                 }
-                continue;
             }
-            if (waited >= timeout_ms) return error.Timeout;
+
+            // Check elapsed time even when reports are being discarded. Otherwise
+            // a steady stream of mouse/keyboard input can keep a read alive forever.
+            const now = try monotonicMilliseconds();
+            if (now >= started and now - started >= timeout) return error.Timeout;
             _ = usleep(1000);
-            waited += 1;
         }
     }
 
@@ -160,6 +163,16 @@ pub const Device = struct {
         c.CFRelease(self.dev);
     }
 };
+
+fn monotonicMilliseconds() !u64 {
+    var ts: std.posix.timespec = undefined;
+    if (std.posix.errno(std.posix.system.clock_gettime(.MONOTONIC, &ts)) != .SUCCESS) {
+        return error.ClockUnavailable;
+    }
+    const seconds: u64 = @intCast(ts.sec);
+    const nanoseconds: u64 = @intCast(ts.nsec);
+    return seconds * std.time.ms_per_s + nanoseconds / std.time.ns_per_ms;
+}
 
 fn runLoopThread(d: *Device) void {
     const rl = c.CFRunLoopGetCurrent();
@@ -279,4 +292,38 @@ fn readStringPropertyBuf(dev: c.IOHIDDeviceRef, comptime key_name: []const u8, b
         return buf[0..len];
     }
     return null;
+}
+
+test "read timeout is not extended by ordinary input reports" {
+    var callback_buf: [MAX_REPORT_LEN]u8 = undefined;
+    var device: Device = .{
+        .dev = null,
+        .callback_buf = &callback_buf,
+        .thread = undefined,
+        .runloop = null,
+    };
+    var stop = std.atomic.Value(bool).init(false);
+
+    const Producer = struct {
+        fn run(d: *Device, stop_flag: *std.atomic.Value(bool)) void {
+            const started = monotonicMilliseconds() catch return;
+            var report = [_]u8{0x01};
+            while (!stop_flag.load(.acquire)) {
+                const now = monotonicMilliseconds() catch return;
+                if (now >= started and now - started >= 250) return;
+                inputReportCallback(@ptrCast(d), 0, null, 0, 0, &report, @intCast(report.len));
+            }
+        }
+    };
+
+    const producer = try std.Thread.spawn(.{}, Producer.run, .{ &device, &stop });
+    defer {
+        stop.store(true, .release);
+        producer.join();
+    }
+
+    const started = try monotonicMilliseconds();
+    try std.testing.expectError(error.Timeout, device.read(20));
+    const elapsed = (try monotonicMilliseconds()) - started;
+    try std.testing.expect(elapsed < 200);
 }

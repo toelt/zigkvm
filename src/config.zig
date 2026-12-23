@@ -126,6 +126,57 @@ pub fn defaultSocketPath(allocator: std.mem.Allocator) ![]const u8 {
     return std.fs.path.join(allocator, &.{ dir, "daemon.sock" });
 }
 
+/// Files and IPC identity associated with one configuration file. The default
+/// configuration retains its original paths; custom configurations get isolated
+/// paths so they cannot accidentally share a daemon, lock, or state file.
+pub const SessionPaths = struct {
+    config_id: []const u8,
+    config_path: []const u8,
+    state_path: []const u8,
+    lock_path: []const u8,
+    daemon_lock_path: []const u8,
+    socket_path: []const u8,
+};
+
+fn absolutePath(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]const u8 {
+    if (std.fs.path.isAbsolute(path)) return std.fs.path.resolveAlloc(allocator, &.{path});
+    const cwd = try std.process.currentPathAlloc(io, allocator);
+    return std.fs.path.resolveAlloc(allocator, &.{ cwd, path });
+}
+
+pub fn sessionPaths(allocator: std.mem.Allocator, io: std.Io, config_path: []const u8) !SessionPaths {
+    const default_path = try defaultConfigPath(allocator);
+    const requested_path = if (config_path.len == 0) default_path else config_path;
+    const path = try absolutePath(allocator, io, requested_path);
+    const canonical_default_path = try absolutePath(allocator, io, default_path);
+    const dir = try supportDir(allocator);
+
+    if (std.mem.eql(u8, path, canonical_default_path)) {
+        return .{
+            .config_id = path,
+            .config_path = path,
+            .state_path = try std.fs.path.join(allocator, &.{ dir, "state.json" }),
+            .lock_path = try std.fs.path.join(allocator, &.{ dir, "lock" }),
+            .daemon_lock_path = try std.fs.path.join(allocator, &.{ dir, "daemon.lock" }),
+            .socket_path = try std.fs.path.join(allocator, &.{ dir, "daemon.sock" }),
+        };
+    }
+
+    // Use a fixed-size, short filename rather than putting the config path in
+    // the Unix socket path, which has a small platform limit.
+    const hash_a = std.hash.Wyhash.hash(0, path);
+    const hash_b = std.hash.Wyhash.hash(1, path);
+    const id = try std.fmt.allocPrint(allocator, "{x:0>16}{x:0>16}", .{ hash_a, hash_b });
+    return .{
+        .config_id = path,
+        .config_path = path,
+        .state_path = try std.fs.path.join(allocator, &.{ dir, try std.fmt.allocPrint(allocator, "state-{s}.json", .{id}) }),
+        .lock_path = try std.fs.path.join(allocator, &.{ dir, try std.fmt.allocPrint(allocator, "lock-{s}", .{id}) }),
+        .daemon_lock_path = try std.fs.path.join(allocator, &.{ dir, try std.fmt.allocPrint(allocator, "daemon-{s}.lock", .{id}) }),
+        .socket_path = try std.fs.path.join(allocator, &.{ dir, try std.fmt.allocPrint(allocator, "daemon-{s}.sock", .{id}) }),
+    };
+}
+
 pub fn load(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ConfigError!Config {
     const data = std.Io.Dir.readFileAlloc(std.Io.Dir.cwd(), io, path, allocator, .unlimited) catch |err| switch (err) {
         error.FileNotFound => return error.FileNotFound,
@@ -576,6 +627,36 @@ test "parse valid config" {
     const mini = cfg.getHost("macmini").?;
     try std.testing.expectEqual(@as(i64, 18), mini.display_input.?);
     try std.testing.expectEqual(@as(i64, 2), mini.channels.mouse.?);
+}
+
+test "session paths preserve defaults and isolate custom configs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+
+    const default_paths = try sessionPaths(allocator, io, "");
+    try std.testing.expectEqualStrings(try defaultStatePath(allocator), default_paths.state_path);
+    try std.testing.expectEqualStrings(try defaultLockPath(allocator), default_paths.lock_path);
+    try std.testing.expectEqualStrings(try defaultDaemonLockPath(allocator), default_paths.daemon_lock_path);
+    try std.testing.expectEqualStrings(try defaultSocketPath(allocator), default_paths.socket_path);
+
+    const explicit_default = try sessionPaths(allocator, io, try defaultConfigPath(allocator));
+    try std.testing.expectEqualStrings(default_paths.socket_path, explicit_default.socket_path);
+
+    const relative = try sessionPaths(allocator, io, "configs/work.yaml");
+    const cwd = try std.process.currentPathAlloc(io, allocator);
+    const absolute_config = try std.fs.path.resolveAlloc(allocator, &.{ cwd, "configs/work.yaml" });
+    const absolute = try sessionPaths(allocator, io, absolute_config);
+    try std.testing.expectEqualStrings(absolute_config, relative.config_id);
+    try std.testing.expectEqualStrings(relative.socket_path, absolute.socket_path);
+    try std.testing.expectEqualStrings(relative.state_path, absolute.state_path);
+
+    const other = try sessionPaths(allocator, io, "configs/other.yaml");
+    try std.testing.expect(!std.mem.eql(u8, relative.socket_path, other.socket_path));
+    try std.testing.expect(!std.mem.eql(u8, relative.daemon_lock_path, other.daemon_lock_path));
+    try std.testing.expect(!std.mem.eql(u8, relative.lock_path, other.lock_path));
+    try std.testing.expect(!std.mem.eql(u8, relative.state_path, other.state_path));
 }
 
 test "reject unknown key" {

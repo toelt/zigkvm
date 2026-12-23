@@ -146,27 +146,30 @@ fn runOrchestrated(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator,
     const only_raw = flagValue(flags, "--only") orelse "";
     const config_path = flagValue(flags, "--config") orelse "";
     const as_json = hasFlag(flags, "--json");
+    const paths = config.sessionPaths(arena, io, config_path) catch |err| {
+        try stderrPrint(io, "error: {s}\n", .{@errorName(err)});
+        return 1;
+    };
 
     const only = orchestrator.parseComponents(arena, only_raw) catch |err| {
         try stderrPrint(io, "invalid --only: {s}\n", .{@errorName(err)});
         return 2;
     };
 
-    var orch = loadOrchestrator(gpa, arena, io, config_path) catch |err| {
+    var orch = loadOrchestrator(gpa, arena, io, paths) catch |err| {
         try stderrPrint(io, "error: {s}\n", .{@errorName(err)});
         return 1;
     };
     defer orch.deinit();
 
     // If the daemon owns this session, route the request through it.
-    const daemon_lock = try config.defaultDaemonLockPath(arena);
-    if (service.isDaemonRunning(io, daemon_lock) catch false) {
-        const sock = try config.defaultSocketPath(arena);
-        const req = switch (cmd) {
+    if (service.isDaemonRunning(io, paths.daemon_lock_path) catch false) {
+        var req = switch (cmd) {
             .target => |t| service.Request{ .action = "switch", .target_host = t, .only = only, .dry_run = dry_run },
             .toggle => service.Request{ .action = "toggle", .dry_run = dry_run },
         };
-        const resp = service.send(io, arena, sock, req) catch |err| {
+        req.config_id = paths.config_id;
+        const resp = service.send(io, arena, paths.socket_path, req) catch |err| {
             try stderrPrint(io, "error: daemon unreachable: {s}\n", .{@errorName(err)});
             return 1;
         };
@@ -194,11 +197,10 @@ fn runOrchestrated(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator,
     return exitCodeFor(code);
 }
 
-fn loadOrchestrator(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, config_path: []const u8) !orchestrator.Orchestrator {
-    const path = if (config_path.len > 0) config_path else try config.defaultConfigPath(arena);
+fn loadOrchestrator(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, paths: config.SessionPaths) !orchestrator.Orchestrator {
     const cfg = try arena.create(config.Config);
-    cfg.* = config.load(arena, io, path) catch |err| {
-        try stderrPrint(io, "config error ({s}): {s}\n", .{ path, @errorName(err) });
+    cfg.* = config.load(arena, io, paths.config_path) catch |err| {
+        try stderrPrint(io, "config error ({s}): {s}\n", .{ paths.config_path, @errorName(err) });
         return err;
     };
     return orchestrator.Orchestrator.init(
@@ -206,8 +208,8 @@ fn loadOrchestrator(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io
         gpa,
         arena,
         io,
-        try config.defaultStatePath(arena),
-        try config.defaultLockPath(arena),
+        paths.state_path,
+        paths.lock_path,
     );
 }
 
@@ -285,8 +287,12 @@ const StatusReport = struct {
 fn runStatus(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, flags: []const [:0]const u8) !u8 {
     const config_path = flagValue(flags, "--config") orelse "";
     const as_json = hasFlag(flags, "--json");
+    const paths = config.sessionPaths(arena, io, config_path) catch |err| {
+        try stderrPrint(io, "error: {s}\n", .{@errorName(err)});
+        return 1;
+    };
 
-    var orch = loadOrchestrator(gpa, arena, io, config_path) catch |err| {
+    var orch = loadOrchestrator(gpa, arena, io, paths) catch |err| {
         try stderrPrint(io, "error: {s}\n", .{@errorName(err)});
         return 1;
     };
@@ -426,6 +432,7 @@ const ServerArgs = struct {
     gpa: std.mem.Allocator,
     socket_path: []const u8,
     lock_path: []const u8,
+    config_id: []const u8,
     orch: *orchestrator.Orchestrator,
     mutex: *std.Io.Mutex,
     stop: *std.atomic.Value(bool),
@@ -433,7 +440,7 @@ const ServerArgs = struct {
 };
 
 fn serverThread(args: ServerArgs) void {
-    service.run(args.io, args.gpa, args.socket_path, args.lock_path, args.orch, args.mutex, args.stop) catch |err| {
+    service.run(args.io, args.gpa, args.socket_path, args.lock_path, args.config_id, args.orch, args.mutex, args.stop) catch |err| {
         args.failed.store(true, .seq_cst);
         args.stop.store(true, .seq_cst);
         var buf: [256]u8 = undefined;
@@ -444,16 +451,20 @@ fn serverThread(args: ServerArgs) void {
 
 fn runDaemon(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, flags: []const [:0]const u8) !u8 {
     const config_path = flagValue(flags, "--config") orelse "";
+    const paths = config.sessionPaths(arena, io, config_path) catch |err| {
+        try stderrPrint(io, "error: {s}\n", .{@errorName(err)});
+        return 1;
+    };
 
-    var orch = loadOrchestrator(gpa, arena, io, config_path) catch |err| {
+    var orch = loadOrchestrator(gpa, arena, io, paths) catch |err| {
         try stderrPrint(io, "error: {s}\n", .{@errorName(err)});
         return 1;
     };
     defer orch.deinit();
     const cfg = orch.cfg;
 
-    const socket_path = try config.defaultSocketPath(arena);
-    const daemon_lock_path = try config.defaultDaemonLockPath(arena);
+    const socket_path = paths.socket_path;
+    const daemon_lock_path = paths.daemon_lock_path;
 
     var stop = std.atomic.Value(bool).init(false);
     var failed = std.atomic.Value(bool).init(false);
@@ -469,6 +480,7 @@ fn runDaemon(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, flags
         .gpa = gpa,
         .socket_path = socket_path,
         .lock_path = daemon_lock_path,
+        .config_id = paths.config_id,
         .orch = &orch,
         .mutex = &mutex,
         .stop = &stop,
