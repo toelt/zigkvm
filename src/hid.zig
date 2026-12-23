@@ -54,6 +54,20 @@ pub fn enumerate(arena: std.mem.Allocator, vendor_id: u16) ![]DeviceInfo {
 // Open a specific device (matched by serial number) and start its input-report
 // run loop. Returns a Device ready for write/read/close.
 pub fn open(allocator: std.mem.Allocator, info: DeviceInfo) !*Device {
+    // Allocate before opening the device so every later failure can use the
+    // same scoped cleanup path without leaking partial allocations.
+    const callback_buf = try allocator.alloc(u8, MAX_REPORT_LEN);
+    errdefer allocator.free(callback_buf);
+
+    const d = try allocator.create(Device);
+    errdefer allocator.destroy(d);
+    d.* = .{
+        .dev = null,
+        .callback_buf = callback_buf,
+        .thread = null,
+        .runloop = null,
+    };
+
     const mgr = c.IOHIDManagerCreate(null, 0) orelse return error.CreateFailed;
     defer c.CFRelease(mgr);
 
@@ -64,6 +78,7 @@ pub fn open(allocator: std.mem.Allocator, info: DeviceInfo) !*Device {
 
     const count: usize = @intCast(c.CFSetGetCount(set));
     const refs = try allocator.alloc(?*anyopaque, count);
+    defer allocator.free(refs);
     c.CFSetGetValues(set, @ptrCast(refs.ptr));
 
     var found: c.IOHIDDeviceRef = null;
@@ -76,10 +91,12 @@ pub fn open(allocator: std.mem.Allocator, info: DeviceInfo) !*Device {
     }
     const dev = found orelse return error.DeviceNotFound;
     _ = c.CFRetain(dev);
+    d.dev = dev;
 
     const rc = c.IOHIDDeviceOpen(dev, 0);
     if (rc != 0) {
         c.CFRelease(dev);
+        d.dev = null;
         return switch (rc) {
             c.kIOReturnNotPermitted => error.NotPermitted,
             c.kIOReturnExclusiveAccess => error.ExclusiveAccess,
@@ -87,13 +104,9 @@ pub fn open(allocator: std.mem.Allocator, info: DeviceInfo) !*Device {
         };
     }
 
-    const d = try allocator.create(Device);
-    d.* = .{
-        .dev = dev,
-        .callback_buf = try allocator.alloc(u8, MAX_REPORT_LEN),
-        .thread = undefined,
-        .runloop = undefined,
-    };
+    // From this point on, every error must stop and join the run loop before
+    // releasing the device or freeing the memory captured by its callbacks.
+    errdefer d.close();
 
     d.thread = std.Thread.spawn(.{}, runLoopThread, .{d}) catch return error.ThreadSpawnFailed;
 
@@ -110,12 +123,14 @@ pub fn open(allocator: std.mem.Allocator, info: DeviceInfo) !*Device {
 pub const Device = struct {
     dev: c.IOHIDDeviceRef,
     callback_buf: []u8,
-    thread: std.Thread,
+    thread: ?std.Thread,
     runloop: c.CFRunLoopRef,
 
     removed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     closed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     ready: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    runloop_ready: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    stop_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     queue: [QUEUE_CAP]ReportSlot = undefined,
     head: usize = 0,
@@ -157,10 +172,24 @@ pub const Device = struct {
 
     pub fn close(self: *Device) void {
         if (self.closed.swap(true, .release)) return;
-        c.CFRunLoopStop(self.runloop);
-        self.thread.join();
-        _ = c.IOHIDDeviceClose(self.dev, 0);
-        c.CFRelease(self.dev);
+        self.stop_requested.store(true, .release);
+
+        // The thread publishes its run loop before using it. If cleanup wins
+        // the race, stop_requested makes the thread exit before scheduling.
+        if (self.runloop_ready.load(.acquire)) {
+            if (self.runloop) |rl| c.CFRunLoopStop(rl);
+        }
+        if (self.thread) |thread| {
+            thread.join();
+            self.thread = null;
+        }
+
+        // A failed open can leave a partially initialized Device.
+        if (self.dev) |dev| {
+            _ = c.IOHIDDeviceClose(dev, 0);
+            c.CFRelease(dev);
+            self.dev = null;
+        }
     }
 };
 
@@ -177,14 +206,25 @@ fn monotonicMilliseconds() !u64 {
 fn runLoopThread(d: *Device) void {
     const rl = c.CFRunLoopGetCurrent();
     d.runloop = rl;
+    d.runloop_ready.store(true, .release);
+    if (d.stop_requested.load(.acquire)) return;
+
     c.IOHIDDeviceScheduleWithRunLoop(d.dev, rl, c.kCFRunLoopDefaultMode);
+    defer {
+        c.IOHIDDeviceRegisterInputReportCallback(d.dev, @ptrCast(d.callback_buf.ptr), @intCast(d.callback_buf.len), null, null);
+        c.IOHIDDeviceRegisterRemovalCallback(d.dev, null, null);
+        c.IOHIDDeviceUnscheduleFromRunLoop(d.dev, rl, c.kCFRunLoopDefaultMode);
+    }
+
     c.IOHIDDeviceRegisterInputReportCallback(d.dev, @ptrCast(d.callback_buf.ptr), @intCast(d.callback_buf.len), inputReportCallback, d);
     c.IOHIDDeviceRegisterRemovalCallback(d.dev, removalCallback, d);
     d.ready.store(true, .release);
-    c.CFRunLoopRun();
-    c.IOHIDDeviceRegisterInputReportCallback(d.dev, @ptrCast(d.callback_buf.ptr), @intCast(d.callback_buf.len), null, null);
-    c.IOHIDDeviceRegisterRemovalCallback(d.dev, null, null);
-    c.IOHIDDeviceUnscheduleFromRunLoop(d.dev, rl, c.kCFRunLoopDefaultMode);
+
+    // Bounded iterations ensure a stop request racing with run-loop startup
+    // cannot leave close() waiting forever in join().
+    while (!d.stop_requested.load(.acquire) and !d.removed.load(.acquire)) {
+        _ = c.CFRunLoopRunInMode(c.kCFRunLoopDefaultMode, 0.1, 1);
+    }
 }
 
 fn removalCallback(context: ?*anyopaque, result: c.IOReturn, sender: ?*anyopaque) callconv(.c) void {
@@ -294,12 +334,33 @@ fn readStringPropertyBuf(dev: c.IOHIDDeviceRef, comptime key_name: []const u8, b
     return null;
 }
 
+test "close joins a thread during partial cleanup" {
+    var callback_buf: [MAX_REPORT_LEN]u8 = undefined;
+    var device: Device = .{
+        .dev = null,
+        .callback_buf = &callback_buf,
+        .thread = null,
+        .runloop = null,
+    };
+
+    const Worker = struct {
+        fn run(d: *Device) void {
+            while (!d.stop_requested.load(.acquire)) _ = usleep(1000);
+        }
+    };
+
+    device.thread = try std.Thread.spawn(.{}, Worker.run, .{&device});
+    device.close();
+    try std.testing.expect(device.thread == null);
+    try std.testing.expect(device.closed.load(.acquire));
+}
+
 test "read timeout is not extended by ordinary input reports" {
     var callback_buf: [MAX_REPORT_LEN]u8 = undefined;
     var device: Device = .{
         .dev = null,
         .callback_buf = &callback_buf,
-        .thread = undefined,
+        .thread = null,
         .runloop = null,
     };
     var stop = std.atomic.Value(bool).init(false);
