@@ -138,6 +138,13 @@ pub const Orchestrator = struct {
     }
 
     pub fn switchHost(self: *Orchestrator, target_host: []const u8, only: []const Component, dry_run: bool) !*OperationRecord {
+        var lock = try self.acquireLock();
+        defer lock.release();
+        return self.switchHostLocked(target_host, only, dry_run);
+    }
+
+    /// Executes a switch while the caller holds the operation lock.
+    fn switchHostLocked(self: *Orchestrator, target_host: []const u8, only: []const Component, dry_run: bool) !*OperationRecord {
         const host_spec = self.cfg.getHost(target_host) orelse return error.InvalidTarget;
         self.beginOperation();
         const selection = try resolveSelection(self.op_arena.allocator(), only);
@@ -145,9 +152,6 @@ pub const Orchestrator = struct {
         if (std.mem.eql(u8, target_host, self.cfg.local_host)) {
             if (contains(selection, .mouse) or contains(selection, .keyboard)) return error.InvalidTarget;
         }
-
-        var lock = try self.acquireLock();
-        defer lock.release();
 
         const rec = try self.op_arena.allocator().create(OperationRecord);
         rec.* = OperationRecord{
@@ -234,6 +238,10 @@ pub const Orchestrator = struct {
         const target = self.cfg.otherHost() catch return error.InvalidTarget;
         const local_spec = self.cfg.getHost(self.cfg.local_host).?;
         const target_spec = self.cfg.getHost(target).?;
+
+        // Keep validation and execution under the same lock as a direct switch.
+        var lock = try self.acquireLock();
+        defer lock.release();
         self.beginOperation();
 
         // Verify both peripherals are on expected local slots before toggling.
@@ -248,7 +256,7 @@ pub const Orchestrator = struct {
             if (session.state.host_info.current_channel != local_spec.channels.keyboard.?) return error.MixedState;
         }
 
-        return self.switchHost(target, &.{}, dry_run);
+        return self.switchHostLocked(target, &.{}, dry_run);
     }
 
     fn preflightFailureRecord(self: *Orchestrator, target_host: []const u8, dry_run: bool, err: anyerror) !*OperationRecord {
@@ -505,6 +513,36 @@ test "state round-trips through saveState/loadState" {
     try std.testing.expectEqual(ComponentStatus.acknowledged, loaded.components[1].status);
     try std.testing.expectEqual(@as(i64, 456), loaded.finished_at.?);
     try std.testing.expectEqual(@as(usize, 2), loaded.only.len);
+}
+
+test "toggle acquires operation lock before peripheral validation" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const path = try tempPath(gpa, "toggle-lock");
+    defer gpa.free(path);
+    defer std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+
+    var held = try locking.Lock.acquire(io, path);
+    defer held.release();
+
+    var hosts = [_]config.HostEntry{
+        .{ .name = "a", .spec = .{ .display_input = 1, .channels = .{ .mouse = 1, .keyboard = 1 } } },
+        .{ .name = "b", .spec = .{ .display_input = 2, .channels = .{ .mouse = 2, .keyboard = 2 } } },
+    };
+    const cfg = config.Config{
+        .local_host = "a",
+        .devices = .{
+            .mouse = .{ .selector = "missing-mouse" },
+            .keyboard = .{ .selector = "missing-keyboard" },
+        },
+        .hosts = &hosts,
+    };
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var orch = Orchestrator.init(&cfg, gpa, arena_state.allocator(), io, "", path);
+    defer orch.deinit();
+
+    try std.testing.expectError(error.Busy, orch.toggle(true));
 }
 
 test "rejects self-handoff before preflight when selection includes peripherals" {
