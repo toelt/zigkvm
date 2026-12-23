@@ -8,6 +8,7 @@ pub const ConfigError = error{
     ReadError,
     MissingHome,
     InvalidYaml,
+    DuplicateKey,
     UnknownKey,
     UnsupportedVersion,
     MissingLocalHost,
@@ -19,6 +20,7 @@ pub const ConfigError = error{
     MissingKeyboardSelector,
     DuplicateSelectors,
     NotEnoughHosts,
+    InvalidHostTopology,
     UnknownLocalHost,
     InvalidHostName,
     MissingDisplayInput,
@@ -26,6 +28,7 @@ pub const ConfigError = error{
     InvalidChannel,
     DuplicateChannel,
     InvalidSwitchOrder,
+    UnsupportedSwitchingMode,
     MissingHotkeyShortcut,
 };
 
@@ -225,7 +228,9 @@ fn parseYaml(arena: std.mem.Allocator, text: []const u8) ConfigError!Value {
     if (lines.items.len == 0) return error.InvalidYaml;
 
     var p = Parser{ .arena = arena, .lines = lines.items, .pos = 0 };
-    return p.parseMapping(lines.items[0].indent);
+    const root = try p.parseMapping(lines.items[0].indent);
+    if (p.pos != lines.items.len) return error.InvalidYaml;
+    return root;
 }
 
 const Parser = struct {
@@ -287,11 +292,12 @@ const Parser = struct {
     fn parseFlowList(self: *Parser, text: []const u8) ConfigError![]Value {
         if (text.len < 2 or text[text.len - 1] != ']') return error.InvalidYaml;
         const inner = std.mem.trim(u8, text[1 .. text.len - 1], " \t");
+        if (inner.len == 0) return &.{};
         var list = std.ArrayList(Value).empty;
         var it = std.mem.splitScalar(u8, inner, ',');
         while (it.next()) |item| {
             const s = std.mem.trim(u8, item, " \t");
-            if (s.len == 0) continue;
+            if (s.len == 0) return error.InvalidYaml;
             try list.append(self.arena, try self.parseScalar(s));
         }
         return list.items;
@@ -397,10 +403,17 @@ fn asOptionalInt(v: Value) ConfigError!?i64 {
 }
 
 fn asMapping(v: Value) ConfigError![]MappingEntry {
-    return switch (v) {
+    const m = switch (v) {
         .mapping => |m| m,
-        else => error.InvalidYaml,
+        else => return error.InvalidYaml,
     };
+    for (m, 0..) |entry, index| {
+        if (entry.key.len == 0) return error.InvalidYaml;
+        for (m[0..index]) |previous| {
+            if (std.mem.eql(u8, entry.key, previous.key)) return error.DuplicateKey;
+        }
+    }
+    return m;
 }
 
 fn bindConfig(arena: std.mem.Allocator, root: Value) ConfigError!Config {
@@ -553,13 +566,16 @@ fn validate(cfg: *Config) ConfigError!void {
     if (cfg.devices.keyboard.selector == null or std.mem.trim(u8, cfg.devices.keyboard.selector.?, " \t").len == 0) return error.MissingKeyboardSelector;
     if (std.mem.eql(u8, std.mem.trim(u8, cfg.devices.mouse.selector.?, " \t"), std.mem.trim(u8, cfg.devices.keyboard.selector.?, " \t"))) return error.DuplicateSelectors;
 
-    if (cfg.hosts.len < 2) return error.NotEnoughHosts;
+    if (cfg.hosts.len != 2) return error.InvalidHostTopology;
     if (cfg.getHost(cfg.local_host) == null) return error.UnknownLocalHost;
 
     var mouse_slots = [4]?[]const u8{ null, null, null, null };
     var keyboard_slots = [4]?[]const u8{ null, null, null, null };
 
-    for (cfg.hosts) |entry| {
+    for (cfg.hosts, 0..) |entry, index| {
+        for (cfg.hosts[0..index]) |previous| {
+            if (std.mem.eql(u8, entry.name, previous.name)) return error.DuplicateKey;
+        }
         if (entry.name.len == 0 or std.mem.indexOfAny(u8, entry.name, " \t\n") != null) return error.InvalidHostName;
         const display_input = entry.spec.display_input orelse return error.MissingDisplayInput;
         if (display_input <= 0) return error.MissingDisplayInput;
@@ -581,6 +597,9 @@ fn validate(cfg: *Config) ConfigError!void {
     } else if (!orderEquals(cfg.switching.order, &default_order)) {
         return error.InvalidSwitchOrder;
     }
+    // Partial switching is not implemented; reject the option rather than
+    // silently ignoring it.
+    if (!cfg.switching.require_all_devices) return error.UnsupportedSwitchingMode;
 
     if (cfg.hotkey.enabled and (cfg.hotkey.shortcut == null or std.mem.trim(u8, cfg.hotkey.shortcut.?, " \t").len == 0)) return error.MissingHotkeyShortcut;
 }
@@ -685,6 +704,37 @@ test "reject unknown key" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     try std.testing.expectError(error.UnknownKey, parse(arena.allocator(), text));
+}
+
+test "reject duplicate keys and trailing input" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    try std.testing.expectError(error.DuplicateKey, parse(allocator, "version: 1\nversion: 1\n"));
+    try std.testing.expectError(error.InvalidYaml, parse(allocator, "  version: 1\nbogus: 1\n"));
+}
+
+test "reject unsupported host topology and switching mode" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const switch_index = std.mem.indexOf(u8, example, "switching:").?;
+    const with_third_host = try std.fmt.allocPrint(
+        allocator,
+        "{s}  third:\n    display_input: 19\n    channels:\n      mouse: 3\n      keyboard: 3\n{s}",
+        .{ example[0..switch_index], example[switch_index..] },
+    );
+    try std.testing.expectError(error.InvalidHostTopology, parse(allocator, with_third_host));
+
+    const option = "require_all_devices: true";
+    const option_index = std.mem.indexOf(u8, example, option).?;
+    const without_all_devices = try std.fmt.allocPrint(allocator, "{s}require_all_devices: false{s}", .{
+        example[0..option_index],
+        example[option_index + option.len ..],
+    });
+    try std.testing.expectError(error.UnsupportedSwitchingMode, parse(allocator, without_all_devices));
 }
 
 test "reject duplicate channel" {

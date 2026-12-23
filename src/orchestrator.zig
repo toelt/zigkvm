@@ -179,23 +179,23 @@ pub const Orchestrator = struct {
 
         if (rec.components[idx(.display)].selected) {
             display_selector = self.preflightDisplay(rec, self.cfg.display.selector.?) catch |err| {
-                return self.finalize(rec, .failed, err);
+                return self.finalize(rec, preflightOverall(err), err);
             };
         }
         if (rec.components[idx(.mouse)].selected) {
             mouse_session = self.preflightPeripheral(rec, .mouse, self.cfg.devices.mouse.selector.?, @intCast(host_spec.channels.mouse.?)) catch |err| {
-                return self.finalize(rec, .failed, err);
+                return self.finalize(rec, preflightOverall(err), err);
             };
         }
         if (rec.components[idx(.keyboard)].selected) {
             keyboard_session = self.preflightPeripheral(rec, .keyboard, self.cfg.devices.keyboard.selector.?, @intCast(host_spec.channels.keyboard.?)) catch |err| {
-                return self.finalize(rec, .failed, err);
+                return self.finalize(rec, preflightOverall(err), err);
             };
         }
 
         if (dry_run) return self.finalize(rec, .dry_run, null);
 
-        self.saveState(rec) catch {};
+        try self.saveState(rec);
 
         var any_succeeded = false;
 
@@ -205,7 +205,7 @@ pub const Orchestrator = struct {
                 const overall: OverallStatus = if (rec.components[idx(.display)].status == .uncertain) .uncertain else .failed;
                 return self.finalize(rec, overall, err);
             };
-            self.saveState(rec) catch {};
+            try self.saveState(rec);
             any_succeeded = true;
         }
 
@@ -216,7 +216,7 @@ pub const Orchestrator = struct {
                 mouse_session = null;
                 return self.finalize(rec, overallAfterFailure(rec, .mouse, any_succeeded), err);
             };
-            self.saveState(rec) catch {};
+            try self.saveState(rec);
             any_succeeded = true;
         }
 
@@ -227,7 +227,7 @@ pub const Orchestrator = struct {
                 keyboard_session = null;
                 return self.finalize(rec, overallAfterFailure(rec, .keyboard, any_succeeded), err);
             };
-            self.saveState(rec) catch {};
+            try self.saveState(rec);
             any_succeeded = true;
         }
 
@@ -271,7 +271,7 @@ pub const Orchestrator = struct {
             .target_host = target_host,
             .dry_run = dry_run,
             .only = selection,
-            .overall = .failed,
+            .overall = if (err == error.WriteUncertain) .uncertain else .failed,
             .in_progress = false,
             .components = .{
                 .{ .selected = contains(selection, .display), .target_value = host_spec.display_input orelse 0 },
@@ -288,12 +288,12 @@ pub const Orchestrator = struct {
         return self.op_arena.allocator().print("op-{d}", .{n});
     }
 
-    fn finalize(self: *Orchestrator, rec: *OperationRecord, overall: OverallStatus, err: ?anyerror) *OperationRecord {
+    fn finalize(self: *Orchestrator, rec: *OperationRecord, overall: OverallStatus, err: ?anyerror) !*OperationRecord {
         rec.overall = overall;
         rec.in_progress = false;
         rec.finished_at = self.nowMs();
         if (err) |e| rec.err = @errorName(e);
-        if (!rec.dry_run) self.saveState(rec) catch {};
+        if (!rec.dry_run) try self.saveState(rec);
         return rec;
     }
 
@@ -306,8 +306,11 @@ pub const Orchestrator = struct {
         return locking.Lock.acquire(self.io, self.lock_path);
     }
 
-    /// Serializes `rec` and atomically replaces state.json with it.
     fn saveState(self: *Orchestrator, rec: *const OperationRecord) !void {
+        self.writeState(rec) catch return error.StatePersistence;
+    }
+
+    fn writeState(self: *Orchestrator, rec: *const OperationRecord) !void {
         if (self.state_path.len == 0) return;
         const json = try std.json.Stringify.valueAlloc(self.gpa, rec, .{
             .whitespace = .indent_2,
@@ -398,7 +401,7 @@ pub const Orchestrator = struct {
 
     fn executePeripheral(self: *Orchestrator, rec: *OperationRecord, comp: Component, session: *peripheral.Session, channel: u8) !void {
         const result = session.switchChannel(channel) catch |err| {
-            rec.components[idx(comp)].status = .failed;
+            rec.components[idx(comp)].status = if (err == error.WriteUncertain) .uncertain else .failed;
             rec.components[idx(comp)].err = @errorName(err);
             return err;
         };
@@ -410,6 +413,10 @@ pub const Orchestrator = struct {
         c.evidence = try self.op_arena.allocator().print("{s} ({s})", .{ @tagName(result.outcome), result.detail });
     }
 };
+
+fn preflightOverall(err: anyerror) OverallStatus {
+    return if (err == error.WriteUncertain) .uncertain else .failed;
+}
 
 fn overallAfterFailure(rec: *OperationRecord, comp: Component, any_succeeded: bool) OverallStatus {
     if (rec.components[idx(comp)].status == .uncertain) return .uncertain;
@@ -424,6 +431,7 @@ pub fn classify(rec: ?*const OperationRecord, err: ?anyerror) []const u8 {
         return switch (e) {
             error.InvalidTarget, error.MixedState => "invalid",
             error.Busy => "busy",
+            error.WriteUncertain, error.StatePersistence => "uncertain",
             else => "failed",
         };
     }
@@ -513,6 +521,39 @@ test "state round-trips through saveState/loadState" {
     try std.testing.expectEqual(ComponentStatus.acknowledged, loaded.components[1].status);
     try std.testing.expectEqual(@as(i64, 456), loaded.finished_at.?);
     try std.testing.expectEqual(@as(usize, 2), loaded.only.len);
+}
+
+test "state persistence failures are surfaced" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const parent = try tempPath(gpa, "state-not-directory");
+    defer gpa.free(parent);
+    var file = try std.Io.Dir.createFileAbsolute(io, parent, .{});
+    file.close(io);
+    defer std.Io.Dir.deleteFileAbsolute(io, parent) catch {};
+
+    const state_path = try std.fs.path.join(gpa, &.{ parent, "state.json" });
+    defer gpa.free(state_path);
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cfg = try arena.create(config.Config);
+    cfg.* = .{};
+    var orch = Orchestrator.init(cfg, gpa, arena, io, state_path, "");
+    defer orch.deinit();
+
+    const rec = try arena.create(OperationRecord);
+    rec.* = .{
+        .operation_id = "op-state-error",
+        .local_host = "a",
+        .target_host = "b",
+        .dry_run = false,
+        .only = &.{},
+        .overall = .failed,
+        .in_progress = false,
+        .components = .{ .{}, .{}, .{} },
+    };
+    try std.testing.expectError(error.StatePersistence, orch.saveState(rec));
 }
 
 test "toggle acquires operation lock before peripheral validation" {

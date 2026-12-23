@@ -8,6 +8,7 @@ const orchestrator = @import("orchestrator.zig");
 const hotkey = @import("hotkey.zig");
 const hotkey_darwin = @import("hotkey_darwin.zig");
 const service = @import("service.zig");
+const locking = @import("lock.zig");
 
 const DiscoverReport = struct {
     displays: []const display.Display,
@@ -237,6 +238,10 @@ fn runOrchestrated(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator,
         try stderrPrint(io, "error: {s}\n", .{@errorName(err)});
         return 1;
     };
+    service.validateSocketPath(paths.socket_path) catch |err| {
+        try stderrPrint(io, "error: {s}\n", .{@errorName(err)});
+        return 1;
+    };
 
     const only = orchestrator.parseComponents(arena, only_raw) catch |err| {
         try stderrPrint(io, "invalid --only: {s}\n", .{@errorName(err)});
@@ -290,6 +295,7 @@ fn runOrchestrated(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator,
 }
 
 fn loadOrchestrator(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, paths: config.SessionPaths) !orchestrator.Orchestrator {
+    if (std.fs.path.dirname(paths.state_path)) |dir| try locking.ensurePrivateDir(io, dir);
     const cfg = try arena.create(config.Config);
     cfg.* = config.load(arena, io, paths.config_path) catch |err| {
         try stderrPrint(io, "config error ({s}): {s}\n", .{ paths.config_path, @errorName(err) });

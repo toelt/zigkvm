@@ -12,6 +12,15 @@ const ipc_timeout: std.Io.Timeout = .{
     },
 };
 
+/// macOS sockaddr_un has a 104-byte sun_path including the terminating NUL.
+/// Leave additional margin over Zig's generic UnixAddress limit.
+pub const max_socket_path_len = std.Io.net.UnixAddress.max_len - 5;
+
+pub fn validateSocketPath(path: []const u8) !void {
+    if (path.len == 0 or path.len > max_socket_path_len) return error.SocketPathTooLong;
+    _ = try std.Io.net.UnixAddress.init(path);
+}
+
 /// Versioned JSON-line IPC command accepted by the daemon.
 pub const Request = struct {
     version: i64 = 0,
@@ -109,6 +118,7 @@ pub fn installSignalHandlers(stop: *std.atomic.Value(bool)) void {
 /// Wakes a blocked accept() by making and closing a throwaway connection.
 /// Call after `stop` has been set so the accept loop exits its wait.
 pub fn requestShutdown(io: std.Io, socket_path: []const u8) void {
+    validateSocketPath(socket_path) catch return;
     const addr = std.Io.net.UnixAddress.init(socket_path) catch return;
     const stream = addr.connect(io) catch return;
     stream.close(io);
@@ -336,6 +346,28 @@ fn connectionWorkerMain(pool: *ConnectionPool, index: usize) void {
     }
 }
 
+fn removeStaleSocket(io: std.Io, socket_path: []const u8) !void {
+    const stat = std.Io.Dir.statFile(std.Io.Dir.cwd(), io, socket_path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    if (stat.kind != .unix_domain_socket) return error.InvalidSocket;
+    try std.Io.Dir.deleteFileAbsolute(io, socket_path);
+}
+
+fn secureSocket(io: std.Io, socket_path: []const u8) !void {
+    try std.Io.Dir.setFilePermissions(
+        std.Io.Dir.cwd(),
+        io,
+        socket_path,
+        std.Io.File.Permissions.fromMode(0o600),
+        .{ .follow_symlinks = false },
+    );
+    const stat = try std.Io.Dir.statFile(std.Io.Dir.cwd(), io, socket_path, .{ .follow_symlinks = false });
+    if (stat.kind != .unix_domain_socket) return error.InvalidSocket;
+    if (stat.permissions.toMode() & 0o7777 != 0o600) return error.InsecureSocket;
+}
+
 /// Runs the daemon: acquires the single-instance lock, listens on `socket_path`
 /// (0600), and serves requests until `stop` is set.
 pub fn run(
@@ -348,30 +380,27 @@ pub fn run(
     mutex: *std.Io.Mutex,
     stop: *std.atomic.Value(bool),
 ) !void {
+    try validateSocketPath(socket_path);
+    if (std.fs.path.dirname(socket_path)) |dir| try locking.ensurePrivateDir(io, dir);
+    if (std.fs.path.dirname(lock_path)) |dir| try locking.ensurePrivateDir(io, dir);
+
     var daemon_lock = try locking.Lock.acquire(io, lock_path);
     defer daemon_lock.release();
 
-    if (std.fs.path.dirname(socket_path)) |dir| {
-        try std.Io.Dir.createDirPath(std.Io.Dir.cwd(), io, dir);
-    }
     // Remove a stale socket now that we hold the daemon lock.
-    std.Io.Dir.deleteFileAbsolute(io, socket_path) catch {};
+    try removeStaleSocket(io, socket_path);
 
     const addr = try std.Io.net.UnixAddress.init(socket_path);
     var server = try addr.listen(io, .{});
     logStderr(io, "daemon listening on {s}\n", .{socket_path});
     defer {
         server.deinit(io);
-        std.Io.Dir.deleteFileAbsolute(io, socket_path) catch {};
+        std.Io.Dir.deleteFileAbsolute(io, socket_path) catch |err| {
+            logStderr(io, "failed to remove socket {s}: {s}\n", .{ socket_path, @errorName(err) });
+        };
     }
 
-    std.Io.Dir.setFilePermissions(
-        std.Io.Dir.cwd(),
-        io,
-        socket_path,
-        std.Io.File.Permissions.fromMode(0o600),
-        .{},
-    ) catch {};
+    try secureSocket(io, socket_path);
 
     const ctx = ConnContext{ .io = io, .gpa = gpa, .config_id = config_id, .orch = orch, .mutex = mutex, .stop = stop };
     var pool: ConnectionPool = undefined;
@@ -395,6 +424,7 @@ pub fn run(
 }
 
 fn connectWithRetry(io: std.Io, socket_path: []const u8) !std.Io.net.Stream {
+    try validateSocketPath(socket_path);
     const addr = try std.Io.net.UnixAddress.init(socket_path);
     var attempts: usize = 0;
     while (attempts <= 50) : (attempts += 1) {
@@ -438,6 +468,25 @@ pub fn send(
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     });
+}
+
+test "socket path length is validated" {
+    var too_long: [max_socket_path_len + 1]u8 = @splat('a');
+    try std.testing.expectError(error.SocketPathTooLong, validateSocketPath(&too_long));
+    try std.testing.expectError(error.SocketPathTooLong, validateSocketPath(""));
+    try validateSocketPath("/tmp/zigkvm-test.sock");
+}
+
+test "stale socket cleanup rejects regular files" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const path = try arena.allocator().print("/tmp/zkd-stale-{d}", .{test_counter.fetchAdd(1, .monotonic)});
+    var file = try std.Io.Dir.createFileAbsolute(io, path, .{});
+    file.close(io);
+    defer std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+
+    try std.testing.expectError(error.InvalidSocket, removeStaleSocket(io, path));
 }
 
 test "request/response json round-trip" {
@@ -556,6 +605,9 @@ test "daemon serves requests over the unix socket" {
         ready = true;
     }
     try std.testing.expect(ready);
+    const socket_stat = try std.Io.Dir.statFile(std.Io.Dir.cwd(), io, socket_path, .{ .follow_symlinks = false });
+    try std.testing.expect(socket_stat.kind == .unix_domain_socket);
+    try std.testing.expect((socket_stat.permissions.toMode() & 0o7777) == 0o600);
 
     // Unknown target -> invalid, without touching hardware.
     const resp = try send(io, arena, socket_path, .{ .config_id = config_id, .action = "switch", .target_host = "bogus", .only = &.{.display}, .dry_run = true });

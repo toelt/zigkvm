@@ -28,6 +28,16 @@ pub const DeviceInfo = struct {
     max_feature_report_size: i32 = 0,
 };
 
+/// HID++ in this project currently supports direct BLE only. Receiver-paired
+/// USB slots require a different, explicitly assigned device index.
+pub fn isDirectBleTransport(transport: []const u8) bool {
+    const direct_ble = [_][]const u8{ "Bluetooth", "Bluetooth HID", "Bluetooth LE", "Bluetooth Low Energy", "BLE" };
+    for (direct_ble) |candidate| {
+        if (std.ascii.eqlIgnoreCase(transport, candidate)) return true;
+    }
+    return false;
+}
+
 pub fn enumerate(arena: std.mem.Allocator, vendor_id: u16) ![]DeviceInfo {
     const mgr = c.IOHIDManagerCreate(null, 0) orelse return error.CreateFailed;
     defer c.CFRelease(mgr);
@@ -54,18 +64,27 @@ pub fn enumerate(arena: std.mem.Allocator, vendor_id: u16) ![]DeviceInfo {
 // Open a specific device (matched by serial number) and start its input-report
 // run loop. Returns a Device ready for write/read/close.
 pub fn open(allocator: std.mem.Allocator, info: DeviceInfo) !*Device {
+    if (!hasDeviceIdentifier(info)) return error.MissingDeviceIdentifier;
+
     // Allocate before opening the device so every later failure can use the
     // same scoped cleanup path without leaking partial allocations.
     const callback_buf = try allocator.alloc(u8, MAX_REPORT_LEN);
-    errdefer allocator.free(callback_buf);
+    var free_callback = true;
+    errdefer {
+        if (free_callback) allocator.free(callback_buf);
+    }
 
     const d = try allocator.create(Device);
-    errdefer allocator.destroy(d);
+    var destroy_device = true;
+    errdefer {
+        if (destroy_device) allocator.destroy(d);
+    }
     d.* = .{
         .dev = null,
         .callback_buf = callback_buf,
         .thread = null,
         .runloop = null,
+        .allocator = null,
     };
 
     const mgr = c.IOHIDManagerCreate(null, 0) orelse return error.CreateFailed;
@@ -106,6 +125,9 @@ pub fn open(allocator: std.mem.Allocator, info: DeviceInfo) !*Device {
 
     // From this point on, every error must stop and join the run loop before
     // releasing the device or freeing the memory captured by its callbacks.
+    free_callback = false;
+    destroy_device = false;
+    d.allocator = allocator;
     errdefer d.close();
 
     d.thread = std.Thread.spawn(.{}, runLoopThread, .{d}) catch return error.ThreadSpawnFailed;
@@ -125,6 +147,8 @@ pub const Device = struct {
     callback_buf: []u8,
     thread: ?std.Thread,
     runloop: c.CFRunLoopRef,
+    /// Set by `open`; when present, `close` releases this device and its callback buffer.
+    allocator: ?std.mem.Allocator = null,
 
     removed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     closed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -138,6 +162,7 @@ pub const Device = struct {
     count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 
     pub fn write(self: *Device, report: []const u8) !void {
+        if (report.len == 0) return error.EmptyReport;
         if (self.closed.load(.acquire) or self.removed.load(.acquire)) return error.DeviceRemoved;
         const rc = c.IOHIDDeviceSetReport(self.dev, c.kIOHIDReportTypeOutput, report[0], @ptrCast(report.ptr), @intCast(report.len));
         if (rc != 0) return error.WriteFailed;
@@ -178,8 +203,11 @@ pub const Device = struct {
         }
     }
 
+    /// Closes the device. Devices returned by `open` also release their
+    /// allocator-owned callback buffer and Device allocation.
     pub fn close(self: *Device) void {
         if (self.closed.swap(true, .release)) return;
+        const allocator = self.allocator;
         self.stop_requested.store(true, .release);
 
         // The thread publishes its run loop before using it. If cleanup wins
@@ -197,6 +225,10 @@ pub const Device = struct {
             _ = c.IOHIDDeviceClose(dev, 0);
             c.CFRelease(dev);
             self.dev = null;
+        }
+        if (allocator) |a| {
+            a.free(self.callback_buf);
+            a.destroy(self);
         }
     }
 };
@@ -279,16 +311,25 @@ fn setVendorMatch(mgr: c.IOHIDManagerRef, vendor_id: u16) !void {
     c.IOHIDManagerSetDeviceMatching(mgr, dict);
 }
 
+fn hasDeviceIdentifier(info: DeviceInfo) bool {
+    return std.mem.trim(u8, info.serial_number, " \t").len > 0 or
+        std.mem.trim(u8, info.physical_device_unique_id, " \t").len > 0;
+}
+
 fn deviceMatches(dev: c.IOHIDDeviceRef, info: DeviceInfo) bool {
-    if (info.serial_number.len > 0) {
+    const has_serial = std.mem.trim(u8, info.serial_number, " \t").len > 0;
+    const has_uid = std.mem.trim(u8, info.physical_device_unique_id, " \t").len > 0;
+    if (!has_serial and !has_uid) return false;
+
+    if (has_serial) {
         var buf: [256]u8 = undefined;
         const serial = readStringPropertyBuf(dev, "SerialNumber", &buf) orelse return false;
-        if (!std.mem.eql(u8, serial, info.serial_number)) return false;
+        if (serial.len == 0 or !std.mem.eql(u8, serial, info.serial_number)) return false;
     }
-    if (info.physical_device_unique_id.len > 0) {
+    if (has_uid) {
         var buf: [256]u8 = undefined;
         const uid = readStringPropertyBuf(dev, "PhysicalDeviceUniqueID", &buf) orelse return false;
-        if (!std.mem.eql(u8, uid, info.physical_device_unique_id)) return false;
+        if (uid.len == 0 or !std.mem.eql(u8, uid, info.physical_device_unique_id)) return false;
     }
     return true;
 }
@@ -340,6 +381,60 @@ fn readStringPropertyBuf(dev: c.IOHIDDeviceRef, comptime key_name: []const u8, b
         return buf[0..len];
     }
     return null;
+}
+
+test "direct BLE transport is explicit" {
+    try std.testing.expect(isDirectBleTransport("Bluetooth"));
+    try std.testing.expect(isDirectBleTransport("bluetooth low energy"));
+    try std.testing.expect(!isDirectBleTransport("USB"));
+    try std.testing.expect(!isDirectBleTransport(""));
+}
+
+test "open requires a device identifier" {
+    try std.testing.expectError(error.MissingDeviceIdentifier, open(std.testing.allocator, .{}));
+    try std.testing.expectError(error.MissingDeviceIdentifier, open(std.testing.allocator, .{ .serial_number = "  " }));
+}
+
+test "write rejects an empty report" {
+    var callback_buf: [MAX_REPORT_LEN]u8 = undefined;
+    var device: Device = .{
+        .dev = null,
+        .callback_buf = &callback_buf,
+        .thread = null,
+        .runloop = null,
+    };
+    const report = [_]u8{};
+    try std.testing.expectError(error.EmptyReport, device.write(&report));
+}
+
+test "close releases allocator-owned device" {
+    const allocator = std.testing.allocator;
+    const callback_buf = try allocator.alloc(u8, MAX_REPORT_LEN);
+    const device = try allocator.create(Device);
+    device.* = .{
+        .dev = null,
+        .callback_buf = callback_buf,
+        .thread = null,
+        .runloop = null,
+        .allocator = allocator,
+    };
+    device.close();
+}
+
+test "close releases arena-owned device" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const callback_buf = try allocator.alloc(u8, MAX_REPORT_LEN);
+    const device = try allocator.create(Device);
+    device.* = .{
+        .dev = null,
+        .callback_buf = callback_buf,
+        .thread = null,
+        .runloop = null,
+        .allocator = allocator,
+    };
+    device.close();
 }
 
 test "close joins a thread during partial cleanup" {

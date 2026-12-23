@@ -36,6 +36,7 @@ pub const Manager = struct {
     pub fn resolveAndPreflight(self: *Manager, role: Role, selector: []const u8, target_channel: u8) !*Session {
         const devices = try hid.enumerate(self.arena, hid.LogitechVendorID);
         const info = try resolveDevice(devices, selector);
+        if (!hid.isDirectBleTransport(info.transport)) return error.UnsupportedTransport;
 
         const dev = try hid.open(self.arena, info);
         errdefer dev.close();
@@ -66,12 +67,14 @@ pub const Manager = struct {
 };
 
 fn resolveDevice(devices: []const hid.DeviceInfo, selector: []const u8) !hid.DeviceInfo {
+    if (std.mem.trim(u8, selector, " \t").len == 0) return error.MissingDeviceIdentifier;
+
     var found: ?hid.DeviceInfo = null;
     var count: usize = 0;
     for (devices) |d| {
-        if (std.mem.eql(u8, d.serial_number, selector) or
-            std.mem.eql(u8, d.physical_device_unique_id, selector))
-        {
+        const serial_matches = d.serial_number.len > 0 and std.mem.eql(u8, d.serial_number, selector);
+        const uid_matches = d.physical_device_unique_id.len > 0 and std.mem.eql(u8, d.physical_device_unique_id, selector);
+        if (serial_matches or uid_matches) {
             found = d;
             count += 1;
         }
@@ -79,4 +82,16 @@ fn resolveDevice(devices: []const hid.DeviceInfo, selector: []const u8) !hid.Dev
     if (count == 0) return error.NotFound;
     if (count > 1) return error.Ambiguous;
     return found.?;
+}
+
+test "resolveDevice requires a nonempty identifier" {
+    const devices = [_]hid.DeviceInfo{
+        .{},
+        .{ .serial_number = "serial-1" },
+    };
+    try std.testing.expectError(error.MissingDeviceIdentifier, resolveDevice(&devices, ""));
+    try std.testing.expectError(error.MissingDeviceIdentifier, resolveDevice(&devices, "  "));
+    try std.testing.expectError(error.NotFound, resolveDevice(&devices, "missing"));
+    const found = try resolveDevice(&devices, "serial-1");
+    try std.testing.expectEqualStrings("serial-1", found.serial_number);
 }
