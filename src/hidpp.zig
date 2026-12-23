@@ -60,6 +60,8 @@ pub const ProtocolError = struct {
 
 pub const Client = struct {
     dev: *hid.Device,
+    /// Replies borrow this storage and remain valid until the next request.
+    report_buf: [hid.MAX_REPORT_LEN]u8 = undefined,
     device_index: u8 = DeviceIndexBLE,
     sw_id: u8 = 0x0A,
     query_timeout_ms: u32 = 600,
@@ -112,7 +114,7 @@ pub const Client = struct {
 
         var remaining: u32 = 1000;
         while (remaining > 0) : (remaining -= 1) {
-            const report = self.dev.read(1) catch |err| switch (err) {
+            const report = self.dev.read(&self.report_buf, 1) catch |err| switch (err) {
                 error.Timeout => continue,
                 error.DeviceRemoved => return .{
                     .target_slot = slot,
@@ -191,7 +193,7 @@ pub const Client = struct {
 
         var remaining: u32 = self.query_timeout_ms;
         while (remaining > 0) : (remaining -= 1) {
-            const report = self.dev.read(1) catch |err| switch (err) {
+            const report = self.dev.read(&self.report_buf, 1) catch |err| switch (err) {
                 error.Timeout => continue,
                 else => return err,
             };

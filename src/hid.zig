@@ -5,7 +5,7 @@ extern fn usleep(useconds: c_uint) c_int;
 
 pub const LogitechVendorID: u16 = 0x046D;
 
-const MAX_REPORT_LEN = 64;
+pub const MAX_REPORT_LEN = 64;
 const QUEUE_CAP = 64;
 
 const ReportSlot = struct {
@@ -143,7 +143,9 @@ pub const Device = struct {
         if (rc != 0) return error.WriteFailed;
     }
 
-    pub fn read(self: *Device, timeout_ms: u32) ![]const u8 {
+    /// Reads a HID++ report into `buffer`. The returned slice borrows `buffer`,
+    /// not the device's reusable queue, and remains valid until the next read.
+    pub fn read(self: *Device, buffer: []u8, timeout_ms: u32) ![]const u8 {
         const started = try monotonicMilliseconds();
         const timeout: u64 = timeout_ms;
         while (true) {
@@ -152,14 +154,20 @@ pub const Device = struct {
             if (self.count.load(.acquire) > 0) {
                 const head = self.head;
                 const slot = &self.queue[head];
-                self.head = (head + 1) % QUEUE_CAP;
-                _ = self.count.fetchSub(1, .release);
                 const report = slot.data[0..slot.len];
                 // Only surface HID++ reports (long 0x11 / short 0x10); skip
                 // ordinary mouse/keyboard input that shares the endpoint.
                 if (report.len >= 1 and (report[0] == 0x11 or report[0] == 0x10)) {
-                    return report;
+                    if (report.len > buffer.len) return error.ReportTooLarge;
+                    // Copy before releasing the slot: the callback may reuse it
+                    // as soon as head/count are advanced.
+                    @memcpy(buffer[0..report.len], report);
+                    self.head = (head + 1) % QUEUE_CAP;
+                    _ = self.count.fetchSub(1, .release);
+                    return buffer[0..report.len];
                 }
+                self.head = (head + 1) % QUEUE_CAP;
+                _ = self.count.fetchSub(1, .release);
             }
 
             // Check elapsed time even when reports are being discarded. Otherwise
@@ -355,6 +363,29 @@ test "close joins a thread during partial cleanup" {
     try std.testing.expect(device.closed.load(.acquire));
 }
 
+test "read returns a copy that survives queue reuse" {
+    var callback_buf: [MAX_REPORT_LEN]u8 = undefined;
+    var device: Device = .{
+        .dev = null,
+        .callback_buf = &callback_buf,
+        .thread = null,
+        .runloop = null,
+    };
+    var read_buf: [MAX_REPORT_LEN]u8 = undefined;
+
+    var first = [_]u8{ 0x11, 1, 2, 3, 4 };
+    inputReportCallback(@ptrCast(&device), 0, null, 0, 0, &first, @intCast(first.len));
+    const report = try device.read(&read_buf, 0);
+    try std.testing.expectEqualSlices(u8, first[0..], report);
+
+    // Reuse every queue slot, including the slot backing the old return value.
+    var replacement = [_]u8{ 0x11, 9, 9, 9, 9 };
+    for (0..QUEUE_CAP) |_| {
+        inputReportCallback(@ptrCast(&device), 0, null, 0, 0, &replacement, @intCast(replacement.len));
+    }
+    try std.testing.expectEqualSlices(u8, first[0..], report);
+}
+
 test "read timeout is not extended by ordinary input reports" {
     var callback_buf: [MAX_REPORT_LEN]u8 = undefined;
     var device: Device = .{
@@ -363,6 +394,7 @@ test "read timeout is not extended by ordinary input reports" {
         .thread = null,
         .runloop = null,
     };
+    var read_buf: [MAX_REPORT_LEN]u8 = undefined;
     var stop = std.atomic.Value(bool).init(false);
 
     const Producer = struct {
@@ -384,7 +416,7 @@ test "read timeout is not extended by ordinary input reports" {
     }
 
     const started = try monotonicMilliseconds();
-    try std.testing.expectError(error.Timeout, device.read(20));
+    try std.testing.expectError(error.Timeout, device.read(&read_buf, 20));
     const elapsed = (try monotonicMilliseconds()) - started;
     try std.testing.expect(elapsed < 200);
 }
