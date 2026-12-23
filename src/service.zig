@@ -4,11 +4,23 @@ const locking = @import("lock.zig");
 
 pub const protocol_version: i64 = 4;
 
-/// Bounds each complete request or response exchange, including trickled input.
+/// Bounds each complete transport exchange, including trickled input: reading
+/// one request line, writing one response, or writing one request line.
 const ipc_timeout: std.Io.Timeout = .{
     .duration = .{
         .clock = .awake,
         .raw = std.Io.Duration.fromMilliseconds(if (@import("builtin").is_test) 150 else 2000),
+    },
+};
+
+/// Bounds how long a client waits for the daemon to execute its request and
+/// reply. The daemon only responds after the switch finishes, which can take
+/// tens of seconds when `m1ddc` or HID++ calls reach their timeouts, so this
+/// must stay much larger than `ipc_timeout`.
+const response_timeout: std.Io.Timeout = .{
+    .duration = .{
+        .clock = .awake,
+        .raw = std.Io.Duration.fromMilliseconds(if (@import("builtin").is_test) 1500 else 60_000),
     },
 };
 
@@ -490,12 +502,14 @@ pub fn send(
     const json = try std.json.Stringify.valueAlloc(allocator, req, .{});
     defer allocator.free(json);
 
-    const deadline = ipc_timeout.toDeadline(io);
-    writeAllTimeout(io, stream, json, deadline) catch |err| return err;
-    writeAllTimeout(io, stream, "\n", deadline) catch |err| return err;
+    // Writing the request is a local socket operation; the reply only arrives
+    // after the daemon finishes executing and may legitimately take far longer.
+    const write_deadline = ipc_timeout.toDeadline(io);
+    writeAllTimeout(io, stream, json, write_deadline) catch |err| return err;
+    writeAllTimeout(io, stream, "\n", write_deadline) catch |err| return err;
 
     var rbuf: [64 * 1024]u8 = undefined;
-    const line = try readRequestLine(io, stream, &rbuf, deadline);
+    const line = try readRequestLine(io, stream, &rbuf, response_timeout.toDeadline(io));
 
     return std.json.parseFromSliceLeaky(Response, allocator, line, .{
         .allocate = .alloc_always,
@@ -604,16 +618,53 @@ fn sendRaw(io: std.Io, allocator: std.mem.Allocator, socket_path: []const u8, li
     const stream = try connectWithRetry(io, socket_path);
     defer stream.close(io);
 
-    const deadline = ipc_timeout.toDeadline(io);
-    writeAllTimeout(io, stream, line, deadline) catch |err| return err;
-    writeAllTimeout(io, stream, "\n", deadline) catch |err| return err;
+    const write_deadline = ipc_timeout.toDeadline(io);
+    writeAllTimeout(io, stream, line, write_deadline) catch |err| return err;
+    writeAllTimeout(io, stream, "\n", write_deadline) catch |err| return err;
 
     var rbuf: [64 * 1024]u8 = undefined;
-    const resp_line = try readRequestLine(io, stream, &rbuf, deadline);
+    const resp_line = try readRequestLine(io, stream, &rbuf, response_timeout.toDeadline(io));
     return std.json.parseFromSliceLeaky(Response, allocator, resp_line, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     });
+}
+
+test "client waits for a slow daemon response beyond the transport timeout" {
+    const io = std.testing.io;
+    const Slow = struct {
+        fn run(io_ctx: std.Io, server: *std.Io.net.Server) void {
+            const stream = server.accept(io_ctx) catch return;
+            defer stream.close(io_ctx);
+            var buf: [4096]u8 = undefined;
+            _ = readRequestLine(io_ctx, stream, &buf, ipc_timeout.toDeadline(io_ctx)) catch return;
+            // Longer than ipc_timeout (150ms in tests) but well inside
+            // response_timeout (1500ms).
+            std.Io.sleep(io_ctx, std.Io.Duration.fromMilliseconds(400), .awake) catch return;
+            writeResponse(io_ctx, std.heap.page_allocator, stream, .{ .code = "invalid" });
+        }
+    };
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const path = try arena.print("/tmp/zkd-slow-{d}.sock", .{test_counter.fetchAdd(1, .monotonic)});
+    std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+    defer std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+
+    const addr = try std.Io.net.UnixAddress.init(path);
+    var server = try addr.listen(io, .{});
+    defer server.deinit(io);
+
+    const server_thread = try std.Thread.spawn(.{}, Slow.run, .{ io, &server });
+    defer server_thread.join();
+
+    const resp = try send(io, arena, path, .{
+        .config_id = "/configs/slow.yaml",
+        .action = "toggle",
+        .dry_run = true,
+    });
+    try std.testing.expectEqualStrings("invalid", resp.code);
 }
 
 test "daemon serves requests over the unix socket" {
