@@ -22,6 +22,7 @@ pub const ConfigError = error{
     UnknownLocalHost,
     InvalidHostName,
     MissingDisplayInput,
+    InvalidDisplayInput,
     InvalidChannel,
     DuplicateChannel,
     InvalidSwitchOrder,
@@ -560,7 +561,9 @@ fn validate(cfg: *Config) ConfigError!void {
 
     for (cfg.hosts) |entry| {
         if (entry.name.len == 0 or std.mem.indexOfAny(u8, entry.name, " \t\n") != null) return error.InvalidHostName;
-        if (entry.spec.display_input == null or entry.spec.display_input.? <= 0) return error.MissingDisplayInput;
+        const display_input = entry.spec.display_input orelse return error.MissingDisplayInput;
+        if (display_input <= 0) return error.MissingDisplayInput;
+        if (display_input > std.math.maxInt(i32)) return error.InvalidDisplayInput;
         const mc = entry.spec.channels.mouse orelse return error.InvalidChannel;
         const kc = entry.spec.channels.keyboard orelse return error.InvalidChannel;
         if (mc < 1 or mc > 3) return error.InvalidChannel;
@@ -627,6 +630,20 @@ test "parse valid config" {
     const mini = cfg.getHost("macmini").?;
     try std.testing.expectEqual(@as(i64, 18), mini.display_input.?);
     try std.testing.expectEqual(@as(i64, 2), mini.channels.mouse.?);
+}
+
+test "reject display input outside i32 range" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const marker = "display_input: 17";
+    const index = std.mem.indexOf(u8, example, marker).?;
+    const text = try std.fmt.allocPrint(allocator, "{s}display_input: 2147483648{s}", .{
+        example[0..index],
+        example[index + marker.len ..],
+    });
+    try std.testing.expectError(error.InvalidDisplayInput, parse(allocator, text));
 }
 
 test "session paths preserve defaults and isolate custom configs" {
