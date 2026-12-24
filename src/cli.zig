@@ -14,8 +14,8 @@ pub const CliArgumentError = error{ UnknownFlag, MissingValue, DuplicateFlag, In
 pub fn usage(io: std.Io) !u8 {
     try output.stderrPrint(io, "usage: zigkvm discover [--json]\n", .{});
     try output.stderrPrint(io, "       zigkvm status [--config path] [--json]\n", .{});
-    try output.stderrPrint(io, "       zigkvm switch <target-host> [--dry-run] [--only ...] [--json]\n", .{});
-    try output.stderrPrint(io, "       zigkvm toggle [--dry-run] [--json]\n", .{});
+    try output.stderrPrint(io, "       zigkvm switch <target-host> [--dry-run] [--only ...] [--config path] [--json]\n", .{});
+    try output.stderrPrint(io, "       zigkvm toggle [--dry-run] [--config path] [--json]\n", .{});
     try output.stderrPrint(io, "       zigkvm daemon [--config path]\n", .{});
     return 2;
 }
