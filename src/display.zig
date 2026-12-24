@@ -173,3 +173,13 @@ test "parse detailed list" {
     try std.testing.expectEqualStrings("93224440-F36A-4FA7-B24B-84CA3174FBAE", displays[0].system_uuid.?);
     try std.testing.expectEqualStrings("BQ80T63", displays[0].an_serial.?);
 }
+
+test "display json serialization omits null optionals" {
+    const d = Display{ .index = 1, .product_name = "DELL S3422DW", .system_uuid = "uuid-123" };
+    const json = try std.json.Stringify.valueAlloc(std.testing.allocator, d, .{ .emit_null_optional_fields = false });
+    defer std.testing.allocator.free(json);
+
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"product_name\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"system_uuid\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"manufacturer\"") == null);
+}

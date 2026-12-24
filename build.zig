@@ -44,8 +44,16 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run zigkvm");
     run_step.dependOn(&run.step);
 
+    const test_module = b.createModule(.{
+        .root_source_file = b.path("src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_module.addImport("iokit", iokit.mod);
+    test_module.addImport("carbon", carbon.mod);
+
     const tests = b.addTest(.{
-        .root_module = root_module,
+        .root_module = test_module,
     });
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);

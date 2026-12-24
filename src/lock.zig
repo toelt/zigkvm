@@ -139,6 +139,13 @@ fn tempPath(allocator: std.mem.Allocator, name: []const u8) ![]const u8 {
     return allocator.print("{s}/zigkvm-test-{d}-{s}", .{ std.mem.span(tmp), n, name });
 }
 
+fn tempDir(allocator: std.mem.Allocator, io: std.Io, name: []const u8) ![]const u8 {
+    const path = try tempPath(allocator, name);
+    errdefer allocator.free(path);
+    try std.Io.Dir.createDirAbsolute(io, path, std.Io.File.Permissions.fromMode(0o700));
+    return path;
+}
+
 test "ensurePrivateDir enforces owner-only permissions" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -171,16 +178,17 @@ test "ensurePrivateDir rejects symlinked directories" {
 test "lock paths reject symlinks" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    const target = try tempPath(gpa, "lock-target");
+    const dir = try tempDir(gpa, io, "lock-symlinks");
+    defer gpa.free(dir);
+    defer std.Io.Dir.deleteTree(std.Io.Dir.cwd(), io, dir) catch {};
+    const target = try std.fs.path.join(gpa, &.{ dir, "target" });
     defer gpa.free(target);
-    const link = try tempPath(gpa, "lock-link");
+    const link = try std.fs.path.join(gpa, &.{ dir, "link" });
     defer gpa.free(link);
 
     var file = try std.Io.Dir.createFileAbsolute(io, target, .{});
     file.close(io);
-    defer std.Io.Dir.deleteFileAbsolute(io, target) catch {};
     try std.Io.Dir.symLinkAbsolute(io, target, link, .{});
-    defer std.Io.Dir.deleteFileAbsolute(io, link) catch {};
 
     try std.testing.expectError(error.NotLockFile, Lock.acquire(io, link));
     try std.testing.expectError(error.NotLockFile, isHeld(io, link));
@@ -204,7 +212,10 @@ test "isHeld propagates probe errors" {
 test "lock excludes concurrent acquirers" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    const path = try tempPath(gpa, "lock");
+    const dir = try tempDir(gpa, io, "lock-exclusion");
+    defer gpa.free(dir);
+    defer std.Io.Dir.deleteTree(std.Io.Dir.cwd(), io, dir) catch {};
+    const path = try std.fs.path.join(gpa, &.{ dir, "operation.lock" });
     defer gpa.free(path);
 
     var held_lock = try Lock.acquire(io, path);
