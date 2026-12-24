@@ -18,7 +18,7 @@ const LOCAL_PEERCRED: u32 = 0x001;
 
 /// Verifies the connecting process runs under `expected_uid`. A failed or
 /// truncated credential probe returns false so callers reject the peer.
-pub fn peerMatchesUser(stream: std.Io.net.Stream, expected_uid: std.c.uid_t) bool {
+fn peerMatchesUser(stream: std.Io.net.Stream, expected_uid: std.c.uid_t) bool {
     var cred: LocalPeerCred = undefined;
     var len: std.c.socklen_t = @sizeOf(LocalPeerCred);
     if (std.c.getsockopt(stream.socket.handle, SOL_LOCAL, LOCAL_PEERCRED, &cred, &len) != 0) return false;
@@ -63,7 +63,7 @@ pub fn isDaemonRunning(io: std.Io, lock_path: []const u8) !bool {
     return locking.isHeld(io, lock_path);
 }
 
-pub fn removeStaleSocket(io: std.Io, socket_path: []const u8) !void {
+fn removeStaleSocket(io: std.Io, socket_path: []const u8) !void {
     const stat = std.Io.Dir.statFile(std.Io.Dir.cwd(), io, socket_path, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
@@ -146,4 +146,41 @@ pub fn run(
         }
         if (!connection_pool.assign(stream)) stream.close(io);
     }
+}
+
+var test_counter: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+
+test "peer credential probe requires the same user" {
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const path = try arena.print("/tmp/zkd-peer-{d}.sock", .{test_counter.fetchAdd(1, .monotonic)});
+    std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+    defer std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+
+    const addr = try std.Io.net.UnixAddress.init(path);
+    var server = try addr.listen(io, .{});
+    defer server.deinit(io);
+
+    const client = try addr.connect(io);
+    defer client.close(io);
+    const accepted = try server.accept(io);
+    defer accepted.close(io);
+
+    const self_uid = std.c.geteuid();
+    try std.testing.expect(peerMatchesUser(accepted, self_uid));
+    try std.testing.expect(!peerMatchesUser(accepted, self_uid +% 1));
+}
+
+test "stale socket cleanup rejects regular files" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const path = try arena.allocator().print("/tmp/zkd-stale-{d}", .{test_counter.fetchAdd(1, .monotonic)});
+    var file = try std.Io.Dir.createFileAbsolute(io, path, .{});
+    file.close(io);
+    defer std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+
+    try std.testing.expectError(error.InvalidSocket, removeStaleSocket(io, path));
 }

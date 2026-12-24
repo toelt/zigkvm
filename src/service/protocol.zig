@@ -68,3 +68,39 @@ pub const Response = struct {
     @"error": []const u8 = "",
     code: []const u8 = "",
 };
+
+test "request/response json round-trip" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const req = Request{
+        .version = protocol_version,
+        .config_id = "/configs/work.yaml",
+        .action = "switch",
+        .target_host = "macbook",
+        .only = &.{ .display, .mouse },
+        .dry_run = true,
+    };
+    const json = try std.json.Stringify.valueAlloc(a, req, .{});
+    const parsed = try parseRequest(a, json);
+    try std.testing.expectEqual(protocol_version, parsed.version);
+    try std.testing.expectEqualStrings("/configs/work.yaml", parsed.config_id);
+    try std.testing.expectEqualStrings("switch", parsed.action);
+    try std.testing.expectEqualStrings("macbook", parsed.target_host);
+    try std.testing.expectEqual(@as(usize, 2), parsed.only.len);
+    try std.testing.expect(parsed.dry_run);
+}
+
+test "request parser rejects unknown, missing, and duplicate values" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try std.testing.expectError(error.UnknownField, parseRequest(a, "{\"version\":4,\"config_id\":\"/configs/work.yaml\",\"action\":\"switch\",\"target_host\":\"macbook\",\"only\":[\"display\"],\"dry_run\":true,\"onyl\":[]}"));
+    try std.testing.expectError(error.MissingField, parseRequest(a, "{\"version\":4,\"config_id\":\"/configs/work.yaml\",\"action\":\"switch\",\"target_host\":\"macbook\",\"only\":[\"display\"]}"));
+    try std.testing.expectError(error.MissingField, parseRequest(a, "{\"version\":4,\"config_id\":\"/configs/work.yaml\",\"action\":\"switch\",\"target_host\":\"macbook\",\"dry_run\":true}"));
+    try std.testing.expectError(error.DuplicateField, parseRequest(a, "{\"version\":4,\"config_id\":\"/configs/work.yaml\",\"action\":\"toggle\",\"dry_run\":true,\"dry_run\":false}"));
+    try std.testing.expectError(error.EmptyComponentList, parseRequest(a, "{\"version\":4,\"config_id\":\"/configs/work.yaml\",\"action\":\"switch\",\"target_host\":\"macbook\",\"only\":[],\"dry_run\":true}"));
+    try std.testing.expectError(error.DuplicateComponent, parseRequest(a, "{\"version\":4,\"config_id\":\"/configs/work.yaml\",\"action\":\"switch\",\"target_host\":\"macbook\",\"only\":[\"display\",\"display\"],\"dry_run\":true}"));
+}

@@ -3,7 +3,6 @@ test {
     _ = @import("main.zig");
     _ = @import("cli.zig");
     _ = @import("config.zig");
-    _ = @import("config/tests.zig");
     _ = @import("display.zig");
     _ = @import("hid.zig");
     _ = @import("hid/tests.zig");
@@ -15,6 +14,8 @@ test {
     _ = @import("hotkey.zig");
     _ = @import("hotkey_darwin.zig");
     _ = @import("service.zig");
-    _ = @import("service/tests.zig");
+    _ = @import("service/protocol.zig");
+    _ = @import("service/transport.zig");
+    _ = @import("service/daemon.zig");
     _ = @import("service/integration_test.zig");
 }

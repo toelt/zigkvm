@@ -105,3 +105,10 @@ pub fn connectWithRetry(io: std.Io, socket_path: []const u8) !std.Io.net.Stream 
     }
     return error.ConnectionRefused;
 }
+
+test "socket path length is validated" {
+    var too_long: [max_socket_path_len + 1]u8 = @splat('a');
+    try std.testing.expectError(error.SocketPathTooLong, validateSocketPath(&too_long));
+    try std.testing.expectError(error.SocketPathTooLong, validateSocketPath(""));
+    try validateSocketPath("/tmp/zigkvm-test.sock");
+}
