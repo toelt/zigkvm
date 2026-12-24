@@ -678,6 +678,7 @@ test "display json serialization omits null optionals" {
 // collected; Zig's lazy analysis otherwise skips modules that no test references.
 test {
     _ = @import("config.zig");
+    _ = @import("config/tests.zig");
     _ = @import("display.zig");
     _ = @import("hid.zig");
     _ = @import("hidpp.zig");
