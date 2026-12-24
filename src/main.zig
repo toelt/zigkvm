@@ -681,6 +681,7 @@ test {
     _ = @import("config/tests.zig");
     _ = @import("display.zig");
     _ = @import("hid.zig");
+    _ = @import("hid/tests.zig");
     _ = @import("hidpp.zig");
     _ = @import("peripheral.zig");
     _ = @import("orchestrator.zig");
