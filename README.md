@@ -113,8 +113,9 @@ After configuring each Mac, run from the repository root:
 scripts/build-signed-app.sh
 ```
 
-The defaults can be overridden with `ZIGKVM_SIGNING_IDENTITY`,
-`ZIGKVM_BUNDLE_ID`, `ZIGKVM_INSTALLED_APP`, and `ZIGKVM_VERSION`. For example:
+The builder compares against `/Applications/ZigKVM.app` by default. The defaults
+can be overridden with `ZIGKVM_SIGNING_IDENTITY`, `ZIGKVM_BUNDLE_ID`,
+`ZIGKVM_INSTALLED_APP`, and `ZIGKVM_VERSION`. For example:
 
 ```sh
 ZIGKVM_SIGNING_IDENTITY="My Code Signing Identity" scripts/build-signed-app.sh
@@ -131,11 +132,11 @@ Set the build, destination, and backup paths. The backup directory must be new:
 
 ```sh
 SIGNED_APP=/absolute/path/from/the/builder
-APP_DIR="$HOME/Applications/ZigKVM.app"
+APP_DIR="/Applications/ZigKVM.app"
 PLIST="$HOME/Library/LaunchAgents/com.zigkvm.daemon.plist"
 SUPPORT_DIR="$HOME/Library/Application Support/ZigKVM"
-BACKUP_DIR="$HOME/Applications/ZigKVM-backup-$(date +%Y%m%d-%H%M%S)"
-mkdir -p "$BACKUP_DIR" "$HOME/Applications" "$(dirname "$PLIST")"
+BACKUP_DIR="/Applications/ZigKVM-backup-$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$BACKUP_DIR" "/Applications" "$(dirname "$PLIST")"
 ```
 
 1. **Stop and verify the agent.** If `launchctl print` shows it running, run
@@ -161,7 +162,7 @@ mkdir -p "$BACKUP_DIR" "$HOME/Applications" "$(dirname "$PLIST")"
    then rename it. This does not merge into an older app:
 
    ```sh
-   APP_NEW="$HOME/Applications/.ZigKVM.new.app"
+   APP_NEW="/Applications/.ZigKVM.new.app"
    cp -R "$SIGNED_APP" "$APP_NEW"
    mv "$APP_NEW" "$APP_DIR"
    codesign --verify --deep --strict --verbose=2 "$APP_DIR"

@@ -5,7 +5,7 @@ set -euo pipefail
 ROOT="${0:A:h:h}"
 IDENTITY="${ZIGKVM_SIGNING_IDENTITY:-ZigKVM Local Signing}"
 BUNDLE_ID="${ZIGKVM_BUNDLE_ID:-local.zigkvm}"
-INSTALLED_APP="${ZIGKVM_INSTALLED_APP:-$HOME/Applications/ZigKVM.app}"
+INSTALLED_APP="${ZIGKVM_INSTALLED_APP:-/Applications/ZigKVM.app}"
 SHORT_VERSION="${ZIGKVM_VERSION:-1.0.0}"
 
 fail() {
