@@ -48,6 +48,7 @@ EXPECTED_REQUIREMENT="identifier \"$BUNDLE_ID\" and certificate leaf = H\"$CERT_
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$ROOT/scripts/app/Info.plist" "$APP_DIR/Contents/Info.plist"
 cp "$ROOT/zig-out/bin/zigkvm" "$APP_DIR/Contents/MacOS/zigkvm"
+cp "$ROOT/ZigKVM.icns" "$APP_DIR/Contents/Resources/ZigKVM.icns"
 plutil -replace CFBundleIdentifier -string "$BUNDLE_ID" "$APP_DIR/Contents/Info.plist"
 plutil -replace CFBundleShortVersionString -string "$SHORT_VERSION" "$APP_DIR/Contents/Info.plist"
 plutil -replace CFBundleVersion -string "$BUILD_NUMBER" "$APP_DIR/Contents/Info.plist"

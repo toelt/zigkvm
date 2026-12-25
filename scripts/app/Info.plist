@@ -17,6 +17,9 @@
     <key>CFBundleDisplayName</key>
     <string>ZigKVM</string>
 
+    <key>CFBundleIconFile</key>
+    <string>ZigKVM.icns</string>
+
     <key>CFBundlePackageType</key>
     <string>APPL</string>
 
