@@ -69,6 +69,7 @@ const example =
     \\hotkey:
     \\  enabled: false
     \\  shortcut: null
+    \\  log_results: true
 ;
 
 test "parse valid config" {
@@ -79,10 +80,16 @@ test "parse valid config" {
     try std.testing.expectEqualStrings("93224440-F36A-4FA7-B24B-84CA3174FBAE", cfg.display.selector.?);
     try std.testing.expectEqual(@as(usize, 2), cfg.hosts.len);
     try std.testing.expectEqualStrings("macmini", try cfg.otherHost());
+    try std.testing.expect(cfg.hotkey.log_results);
 
     const mini = cfg.getHost("macmini").?;
     try std.testing.expectEqual(@as(i64, 18), mini.display_input.?);
     try std.testing.expectEqual(@as(i64, 2), mini.channels.mouse.?);
+}
+
+test "hotkey result logging is opt-in" {
+    const cfg = Config{};
+    try std.testing.expect(!cfg.hotkey.log_results);
 }
 
 test "reject display input outside i32 range" {

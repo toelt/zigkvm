@@ -193,6 +193,8 @@ fn bindHotkey(v: Value) ConfigError!HotkeyConfig {
             cfg.enabled = try asBool(entry.value);
         } else if (std.mem.eql(u8, entry.key, "shortcut")) {
             cfg.shortcut = try asOptionalString(entry.value);
+        } else if (std.mem.eql(u8, entry.key, "log_results")) {
+            cfg.log_results = try asBool(entry.value);
         } else return error.UnknownKey;
     }
     return cfg;

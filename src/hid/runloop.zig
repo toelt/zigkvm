@@ -6,10 +6,18 @@ const Device = device_mod.Device;
 const MAX_REPORT_LEN = types.MAX_REPORT_LEN;
 const QUEUE_CAP = types.QUEUE_CAP;
 
-pub fn runLoopThread(d: *Device) void {
+/// Publishes a run loop retained by the device until close finishes joining
+/// the worker. This keeps CFRunLoopStop valid even if the worker already exited.
+pub fn publishRunLoop(d: *Device) c.CFRunLoopRef {
     const rl = c.CFRunLoopGetCurrent();
+    _ = c.CFRetain(rl);
     d.runloop = rl;
     d.runloop_ready.store(true, .release);
+    return rl;
+}
+
+pub fn runLoopThread(d: *Device) void {
+    const rl = publishRunLoop(d);
     if (d.stop_requested.load(.acquire)) return;
 
     c.IOHIDDeviceScheduleWithRunLoop(d.dev, rl, c.kCFRunLoopDefaultMode);

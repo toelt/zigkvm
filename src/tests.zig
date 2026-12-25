@@ -1,6 +1,7 @@
 test {
     // Compile the executable entry point and its command modules.
     _ = @import("main.zig");
+    _ = @import("commands/daemon.zig");
     _ = @import("cli.zig");
     _ = @import("config.zig");
     _ = @import("display.zig");

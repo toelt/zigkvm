@@ -68,6 +68,8 @@ pub const SwitchingConfig = struct {
 pub const HotkeyConfig = struct {
     enabled: bool = false,
     shortcut: ?[]const u8 = null,
+    /// Temporary diagnostics for shortcut delivery and operation results.
+    log_results: bool = false,
 };
 
 pub const Config = struct {

@@ -75,14 +75,20 @@ pub const Device = struct {
         const allocator = self.allocator;
         self.stop_requested.store(true, .release);
 
-        // The thread publishes its run loop before using it. If cleanup wins
-        // the race, stop_requested makes the thread exit before scheduling.
+        // The thread publishes a retained run loop before using it. If cleanup
+        // wins the race, stop_requested makes the thread exit before scheduling.
         if (self.runloop_ready.load(.acquire)) {
             if (self.runloop) |rl| c.CFRunLoopStop(rl);
         }
         if (self.thread) |thread| {
             thread.join();
             self.thread = null;
+        }
+        // The worker may already have exited, so release only after join. This
+        // also covers a worker that published its run loop after our first check.
+        if (self.runloop) |rl| {
+            c.CFRelease(rl);
+            self.runloop = null;
         }
 
         // A failed open can leave a partially initialized Device.

@@ -143,3 +143,34 @@ test "read timeout is not extended by ordinary input reports" {
     const elapsed = (try monotonicMilliseconds()) - started;
     try std.testing.expect(elapsed < 200);
 }
+
+test "close releases run loop after worker exits" {
+    var callback_buf: [MAX_REPORT_LEN]u8 = undefined;
+    var device: Device = .{
+        .dev = null,
+        .callback_buf = &callback_buf,
+        .thread = null,
+        .runloop = null,
+    };
+    var finished = std.atomic.Value(bool).init(false);
+
+    const Worker = struct {
+        fn run(d: *Device, done: *std.atomic.Value(bool)) void {
+            _ = runloop.publishRunLoop(d);
+            done.store(true, .release);
+        }
+    };
+
+    device.thread = try std.Thread.spawn(.{}, Worker.run, .{ &device, &finished });
+    defer if (!device.closed.load(.acquire)) device.close();
+
+    var waited: usize = 0;
+    while (!finished.load(.acquire) and waited < 1000) : (waited += 1) {
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+    }
+    try std.testing.expect(finished.load(.acquire));
+
+    device.close();
+    try std.testing.expect(device.thread == null);
+    try std.testing.expect(device.runloop == null);
+}
